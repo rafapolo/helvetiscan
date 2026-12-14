@@ -195,7 +195,15 @@ pub(crate) async fn dispatcher_loop_dns(
 
             joinset.spawn(async move {
                 let _permit = permit;
-                let row = fetch_dns_info(&resolver, domain).await;
+                let row = match tokio::time::timeout(
+                    DNS_DOMAIN_TIMEOUT,
+                    fetch_dns_info(&resolver, domain.clone()),
+                )
+                .await
+                {
+                    Ok(row) => row,
+                    Err(_) => dns_timeout_row(domain),
+                };
                 let _ = tx.send(row).await;
             });
 
@@ -217,7 +225,15 @@ pub(crate) async fn dispatcher_loop_dns(
 
             joinset.spawn(async move {
                 let _permit = permit;
-                let row = fetch_dns_info(&resolver, domain).await;
+                let row = match tokio::time::timeout(
+                    DNS_DOMAIN_TIMEOUT,
+                    fetch_dns_info(&resolver, domain.clone()),
+                )
+                .await
+                {
+                    Ok(row) => row,
+                    Err(_) => dns_timeout_row(domain),
+                };
                 let _ = tx.send(row).await;
             });
 
@@ -233,6 +249,39 @@ pub(crate) async fn dispatcher_loop_dns(
 
     drop(result_tx);
     Ok(())
+}
+
+/// Teto de relógio para resolver um domínio. `fetch_dns_info` dispara ~9 lookups de registros mais
+/// DNSSEC, PTR e a sondagem de e-mail; o timeout por consulta do hickory não impediu o travamento de
+/// 2026-12 (conexões TCP meio-fechadas do Cloudflare acumularam em CLOSE-WAIT e tarefas ficaram
+/// penduradas para sempre, segurando suas permissões do semáforo até o estágio inteiro emperrar).
+/// Este timeout externo garante que toda tarefa termina, então o estágio nunca mais trava; um
+/// domínio que estoura o teto vira uma linha de erro `timeout`, reescaneável depois com
+/// `--retry-errors timeout`.
+const DNS_DOMAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(45);
+
+/// Linha de erro mínima para um domínio que estourou `DNS_DOMAIN_TIMEOUT`.
+fn dns_timeout_row(domain: String) -> DnsRow {
+    DnsRow {
+        domain,
+        status: ScanStatus::Error,
+        error_kind: Some(ErrorKind::Timeout),
+        ns: Vec::new(),
+        mx: Vec::new(),
+        cname: None,
+        a: Vec::new(),
+        aaaa: Vec::new(),
+        txt_spf: None,
+        txt_dmarc: None,
+        ttl: None,
+        ptr: None,
+        dnssec_signed: None,
+        dnssec_valid: None,
+        caa: Vec::new(),
+        wildcard: false,
+        txt_all: Vec::new(),
+        email_security: None,
+    }
 }
 
 pub(crate) async fn fetch_dns_info(resolver: &TokioResolver, domain: String) -> DnsRow {
