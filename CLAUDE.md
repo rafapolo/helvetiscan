@@ -53,17 +53,27 @@ pub(crate) async fn cmd_xxx(
 ) -> Result<()>
 ```
 It loads domains missing the corresponding `_at`/status column, fans out over `tokio` with a bounded
-`--concurrency`, and flushes results back to SQLite in batches. When `cmd_xxx` is invoked standalone it
+`--concurrency`, and flushes results back to SQLite in batches. The reader/dispatcher/shutdown half is shared:
+`feed` + `dispatch` + `finish_stage` in `shared.rs`. Rules it enforces, model-checked in `specs/tla/`: every task
+has a wall-clock cap, an interrupted stage returns `Err` (exit 0 makes `monthly.sh` mark it `.done`; exception: `ports`/`subdomains` items that hit the cap are
+reported on stderr and stay pending, without failing the stage), and a
+"scanned at" marker commits in the same transaction (`shared::atomic`) as the rows it vouches for. When `cmd_xxx` is invoked standalone it
 creates its own `Progress`/cancellation defaults; `full` wires in shared ones so all modules report through
 one multi-line progress display and one error-rate supervisor.
+
+`full` skips a Phase-1 module that fails or the supervisor cancels, and a Phase-2/3 step that fails,
+and finishes the rest (exit 0, so `monthly.sh` carries on); the skipped step's domains stay pending
+for its own next run. A global shutdown is the exception — it ends `full` with an error or a forced
+exit, so an interrupted run is never taken for a complete one.
 
 ### `full` pipeline phases (`cmd_full_pipeline` in main.rs)
 1. **Phase 1 — parallel network scans**: http, dns, tls, ports, subdomains run concurrently as a
    `JoinSet`, each with its own cancellation channel. An `error_rate_supervisor` cancels a module early if its
    *transport-error* rate (timeouts/refused/reset — not non-resolving or HTTPS-less domains, which are zone
    facts, so a namespace full of dead domains can't trip it) stays above `--error-threshold` for several
-   consecutive 2s windows, once past the `--min-samples` warm-up gate. Ctrl-C/SIGTERM triggers a global
-   shutdown that fans out to every module's cancel channel; a second Ctrl-C forces an immediate exit.
+   consecutive 2s windows, once past the `--min-samples` warm-up gate. SIGTERM, or Ctrl-C twice,
+   triggers a global shutdown that fans out to every module's cancel channel and skips Phases 2-3; one more
+   signal after that forces an immediate exit.
 2. **Phase 2 — sequential post-processing**: smtp-check, update-cves, classify, sovereignty (each depends on
    Phase 1 data being present).
 3. **Phase 3 — benchmark**: reads everything through the `risk_score` SQL view.

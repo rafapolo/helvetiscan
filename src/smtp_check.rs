@@ -9,13 +9,12 @@ use rustls::pki_types::ServerName;
 use rustls::ClientConfig;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
-use tokio::sync::{mpsc, Semaphore};
-use tokio::task::JoinSet;
+use tokio::sync::mpsc;
 use tokio_rustls::TlsConnector;
 
 use crate::shared::{
-    build_default_resolver, progress_reporter, sql_bool, sql_bool_opt, sql_string, sql_string_opt,
-    DISPATCH_BATCH_SIZE, DISPATCH_BATCH_SLEEP, Progress,
+    atomic_write, build_default_resolver, dispatch, feed, finish_stage, progress_reporter,
+    shutdown_on_signal, sql_bool, sql_bool_opt, sql_string, sql_string_opt, Progress,
 };
 use crate::dns_scan::resolve_first_ip;
 use crate::SmtpCheckArgs;
@@ -81,7 +80,7 @@ pub(crate) async fn cmd_smtp_check(
     }
     let conn = crate::shared::open_db(&args.db)
         .with_context(|| format!("open db {:?}", args.db))?;
-    crate::schema::ensure_smtp_tls_check_schema(&conn)?;
+    atomic_write(&conn, || crate::schema::ensure_smtp_tls_check_schema(&conn))?;
 
     let pending = load_smtp_targets(&conn, args.domain.as_deref())?;
     drop(conn);
@@ -121,35 +120,8 @@ pub(crate) async fn cmd_smtp_check(
         move || writer_loop(db_path, result_rx, progress, done_tx, 500)
     });
 
-    let mut shutdown_rx = match ext_shutdown_rx {
-        Some(rx) => rx,
-        None => {
-            let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-            tokio::spawn(async move {
-                crate::shared::wait_for_shutdown_signal().await;
-                let _ = shutdown_tx.send(true);
-            });
-            shutdown_rx
-        }
-    };
-
-    let dispatcher_cancel_rx = shutdown_rx.clone();
-    let reader_handle = tokio::spawn({
-        let progress = progress.clone();
-        async move {
-            for target in pending {
-                tokio::select! {
-                    biased;
-                    _ = shutdown_rx.changed() => break,
-                    result = work_tx.send(target) => {
-                        if result.is_err() { break; }
-                        progress.enqueued.fetch_add(1, Ordering::Relaxed);
-                    }
-                }
-            }
-            Ok::<(), anyhow::Error>(())
-        }
-    });
+    let shutdown_rx = ext_shutdown_rx.unwrap_or_else(shutdown_on_signal);
+    let reader_handle = tokio::spawn(feed(pending, work_tx, progress.clone(), shutdown_rx.clone()));
 
     let progress_handle = if args.quiet || !own_progress {
         drop(done_rx);
@@ -162,35 +134,19 @@ pub(crate) async fn cmd_smtp_check(
         )))
     };
 
-    let dispatcher_handle = tokio::spawn(dispatcher_loop(
+    let dispatcher_handle = tokio::spawn(dispatch(
         work_rx,
         result_tx,
-        Semaphore::new(args.concurrency),
-        resolver,
-        tls_connector,
-        args.clone(),
-        dispatcher_cancel_rx,
+        args.concurrency,
+        SMTP_TARGET_TIMEOUT,
+        shutdown_rx,
+        move |(domain, port): (String, u16)| {
+            let (connector, resolver) = (tls_connector.clone(), resolver.clone());
+            async move { check_smtp_tls(&connector, &resolver, domain, port).await }
+        },
+        |(domain, port)| Some(err_row(domain, port, "timeout".into())),
     ));
-
-    reader_handle
-        .await
-        .context("smtp-check reader task panicked")?
-        .context("smtp-check reader failed")?;
-    dispatcher_handle
-        .await
-        .context("smtp-check dispatcher task panicked")?
-        .context("smtp-check dispatcher failed")?;
-    writer_handle
-        .await
-        .context("smtp-check writer task panicked")?
-        .context("smtp-check writer failed")?;
-
-    if let Some(h) = progress_handle {
-        h.abort();
-        let _ = h.await;
-    }
-
-    Ok(())
+    finish_stage("smtp-check", reader_handle, dispatcher_handle, writer_handle, progress_handle).await
 }
 
 fn build_smtp_tls_connector() -> TlsConnector {
@@ -203,70 +159,24 @@ fn build_smtp_tls_connector() -> TlsConnector {
     TlsConnector::from(Arc::new(config))
 }
 
-async fn dispatcher_loop(
-    mut work_rx: mpsc::Receiver<(String, u16)>,
-    result_tx: mpsc::Sender<SmtpTlsRow>,
-    sem: Semaphore,
-    resolver: hickory_resolver::TokioResolver,
-    connector: TlsConnector,
-    args: SmtpCheckArgs,
-    mut cancel_rx: tokio::sync::watch::Receiver<bool>,
-) -> Result<()> {
-    let sem = Arc::new(sem);
-    let resolver = Arc::new(resolver);
-    let connector = Arc::new(connector);
-    let mut joinset = JoinSet::<()>::new();
-    let mut batch = Vec::with_capacity(DISPATCH_BATCH_SIZE);
-    let mut cancelled = false;
-
-    loop {
-        let item = tokio::select! {
-            biased;
-            _ = cancel_rx.changed() => { cancelled = true; break; }
-            maybe = work_rx.recv() => match maybe { Some(d) => d, None => break },
-        };
-        if result_tx.is_closed() { break; }
-        batch.push(item);
-        if batch.len() < DISPATCH_BATCH_SIZE { continue; }
-        for (domain, port) in batch.drain(..) {
-            let permit = sem.clone().acquire_owned().await.context("semaphore closed")?;
-            let tx = result_tx.clone();
-            let resolver = resolver.clone();
-            let connector = connector.clone();
-
-            joinset.spawn(async move {
-                let _permit = permit;
-                let row = check_smtp_tls(&connector, &resolver, domain, port).await;
-                let _ = tx.send(row).await;
-            });
-            while joinset.len() >= args.concurrency {
-                if joinset.join_next().await.is_none() { break; }
-            }
-        }
-        tokio::time::sleep(DISPATCH_BATCH_SLEEP).await;
+fn err_row(domain: String, port: u16, error: String) -> SmtpTlsRow {
+    SmtpTlsRow {
+        domain,
+        port,
+        smtp_banner: None,
+        ehlo_response: None,
+        has_starttls: false,
+        starttls_works: false,
+        tls_version: None,
+        cipher: None,
+        auth_mechanisms: None,
+        allows_relay: None,
+        error: Some(error),
     }
-
-    if !cancelled {
-        for (domain, port) in batch.drain(..) {
-            let permit = sem.clone().acquire_owned().await.context("semaphore closed")?;
-            let tx = result_tx.clone();
-            let resolver = resolver.clone();
-            let connector = connector.clone();
-            joinset.spawn(async move {
-                let _permit = permit;
-                let row = check_smtp_tls(&connector, &resolver, domain, port).await;
-                let _ = tx.send(row).await;
-            });
-            while joinset.len() >= args.concurrency {
-                if joinset.join_next().await.is_none() { break; }
-            }
-        }
-        while joinset.join_next().await.is_some() {}
-    }
-
-    drop(result_tx);
-    Ok(())
 }
+
+/// Backstop per (domain, port): the lookup plus a conversation of ~15 steps of up to 5s each.
+const SMTP_TARGET_TIMEOUT: Duration = Duration::from_secs(120);
 
 async fn check_smtp_tls(
     connector: &TlsConnector,
@@ -275,22 +185,6 @@ async fn check_smtp_tls(
     port: u16,
 ) -> SmtpTlsRow {
     let timeout = Duration::from_secs(5);
-
-    fn err_row(domain: String, port: u16, error: String) -> SmtpTlsRow {
-        SmtpTlsRow {
-            domain,
-            port,
-            smtp_banner: None,
-            ehlo_response: None,
-            has_starttls: false,
-            starttls_works: false,
-            tls_version: None,
-            cipher: None,
-            auth_mechanisms: None,
-            allows_relay: None,
-            error: Some(error),
-        }
-    }
 
     let ip = match resolve_first_ip(resolver, &domain).await {
         Ok(ip) => ip,

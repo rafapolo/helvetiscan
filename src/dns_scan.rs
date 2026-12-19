@@ -7,14 +7,14 @@ use anyhow::{anyhow, Context, Result};
 use hickory_resolver::net::NetError;
 use hickory_resolver::proto::rr::{RData, RecordType};
 use hickory_resolver::TokioResolver;
-use tokio::sync::{mpsc, Semaphore};
-use tokio::task::JoinSet;
+use tokio::sync::mpsc;
 
 use crate::shared::{
-    build_default_resolver, classify_dns_error, dedupe_sorted, progress_reporter,
+    atomic, build_default_resolver, classify_dns_error, dedupe_sorted, dispatch, feed, finish_stage,
+    progress_reporter, shutdown_on_signal,
     sanitize_domain, sql_bool, sql_bool_opt, sql_int_opt, sql_string, sql_string_list,
     sql_string_opt, DnsRow, ErrorKind, Progress, ScanStatus,
-    DISPATCH_BATCH_SIZE, DISPATCH_BATCH_SLEEP,
+    RESOLVE_TIMEOUT,
 };
 use crate::email_security::{analyze_email_security, flush_email_security_batch, EmailSecurityRow};
 use crate::DnsArgs;
@@ -91,35 +91,8 @@ pub(crate) async fn cmd_dns(
         move || writer_loop_dns(db_path, result_rx, progress, done_tx, batch_size)
     });
 
-    let mut shutdown_rx = match ext_shutdown_rx {
-        Some(rx) => rx,
-        None => {
-            let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-            tokio::spawn(async move {
-                crate::shared::wait_for_shutdown_signal().await;
-                let _ = shutdown_tx.send(true);
-            });
-            shutdown_rx
-        }
-    };
-
-    let dispatcher_cancel_rx = shutdown_rx.clone();
-    let reader_handle = tokio::spawn({
-        let progress = progress.clone();
-        async move {
-            for domain in pending {
-                tokio::select! {
-                    biased;
-                    _ = shutdown_rx.changed() => break,
-                    result = work_tx.send(domain) => {
-                        if result.is_err() { break; }
-                        progress.enqueued.fetch_add(1, Ordering::Relaxed);
-                    }
-                }
-            }
-            Ok::<(), anyhow::Error>(())
-        }
-    });
+    let shutdown_rx = ext_shutdown_rx.unwrap_or_else(shutdown_on_signal);
+    let reader_handle = tokio::spawn(feed(pending, work_tx, progress.clone(), shutdown_rx.clone()));
 
     let progress_handle = if args.quiet || !own_progress {
         drop(done_rx);
@@ -132,123 +105,19 @@ pub(crate) async fn cmd_dns(
         )))
     };
 
-    let dispatcher_handle = tokio::spawn(dispatcher_loop_dns(
+    let dispatcher_handle = tokio::spawn(dispatch(
         work_rx,
         result_tx,
-        Semaphore::new(args.concurrency),
-        resolver,
         args.concurrency,
-        dispatcher_cancel_rx,
+        DNS_DOMAIN_TIMEOUT,
+        shutdown_rx,
+        move |domain: String| {
+            let resolver = resolver.clone();
+            async move { fetch_dns_info(&resolver, domain).await }
+        },
+        |domain| Some(dns_timeout_row(domain)),
     ));
-
-    reader_handle
-        .await
-        .context("dns reader task panicked")?
-        .context("dns reader failed")?;
-    dispatcher_handle
-        .await
-        .context("dns dispatcher task panicked")?
-        .context("dns dispatcher failed")?;
-    writer_handle
-        .await
-        .context("dns writer task panicked")?
-        .context("dns writer failed")?;
-
-    if let Some(h) = progress_handle {
-        h.abort();
-        let _ = h.await;
-    }
-
-    Ok(())
-}
-
-pub(crate) async fn dispatcher_loop_dns(
-    mut work_rx: mpsc::Receiver<String>,
-    result_tx: mpsc::Sender<DnsRow>,
-    sem: Semaphore,
-    resolver: TokioResolver,
-    max_concurrency: usize,
-    mut cancel_rx: tokio::sync::watch::Receiver<bool>,
-) -> Result<()> {
-    let sem = Arc::new(sem);
-    let resolver = Arc::new(resolver);
-    let mut joinset = JoinSet::<()>::new();
-    let mut batch = Vec::with_capacity(DISPATCH_BATCH_SIZE);
-    let mut cancelled = false;
-
-    loop {
-        let domain = tokio::select! {
-            biased;
-            _ = cancel_rx.changed() => { cancelled = true; break; }
-            maybe = work_rx.recv() => match maybe { Some(d) => d, None => break },
-        };
-        if result_tx.is_closed() { break; }
-        batch.push(domain);
-        if batch.len() < DISPATCH_BATCH_SIZE {
-            continue;
-        }
-
-        for domain in batch.drain(..) {
-            let permit = sem.clone().acquire_owned().await.context("semaphore closed")?;
-            let resolver = resolver.clone();
-            let tx = result_tx.clone();
-
-            joinset.spawn(async move {
-                let _permit = permit;
-                let row = match tokio::time::timeout(
-                    DNS_DOMAIN_TIMEOUT,
-                    fetch_dns_info(&resolver, domain.clone()),
-                )
-                .await
-                {
-                    Ok(row) => row,
-                    Err(_) => dns_timeout_row(domain),
-                };
-                let _ = tx.send(row).await;
-            });
-
-            while joinset.len() >= max_concurrency {
-                if joinset.join_next().await.is_none() {
-                    break;
-                }
-            }
-        }
-
-        tokio::time::sleep(DISPATCH_BATCH_SLEEP).await;
-    }
-
-    if !cancelled {
-        for domain in batch.drain(..) {
-            let permit = sem.clone().acquire_owned().await.context("semaphore closed")?;
-            let resolver = resolver.clone();
-            let tx = result_tx.clone();
-
-            joinset.spawn(async move {
-                let _permit = permit;
-                let row = match tokio::time::timeout(
-                    DNS_DOMAIN_TIMEOUT,
-                    fetch_dns_info(&resolver, domain.clone()),
-                )
-                .await
-                {
-                    Ok(row) => row,
-                    Err(_) => dns_timeout_row(domain),
-                };
-                let _ = tx.send(row).await;
-            });
-
-            while joinset.len() >= max_concurrency {
-                if joinset.join_next().await.is_none() {
-                    break;
-                }
-            }
-        }
-
-        while joinset.join_next().await.is_some() {}
-    }
-
-    drop(result_tx);
-    Ok(())
+    finish_stage("dns", reader_handle, dispatcher_handle, writer_handle, progress_handle).await
 }
 
 /// Teto de relógio para resolver um domínio. `fetch_dns_info` dispara ~9 lookups de registros mais
@@ -468,7 +337,10 @@ async fn first_ptr_record(
 }
 
 pub(crate) async fn resolve_first_ip(resolver: &TokioResolver, domain: &str) -> std::result::Result<IpAddr, ErrorKind> {
-    let lookup = resolver.lookup_ip(domain).await.map_err(|e| classify_dns_error(&e))?;
+    let lookup = tokio::time::timeout(RESOLVE_TIMEOUT, resolver.lookup_ip(domain))
+        .await
+        .map_err(|_| ErrorKind::Timeout)?
+        .map_err(|e| classify_dns_error(&e))?;
     lookup.iter().next().ok_or(ErrorKind::NotFound)
 }
 
@@ -514,15 +386,14 @@ fn flush_dns_and_email_batch(conn: &rusqlite::Connection, batch: &mut Vec<DnsRow
         .iter()
         .filter_map(|r| r.email_security.clone())
         .collect();
-    flush_dns_batch(conn, batch)?;
-    if !es_batch.is_empty() {
-        flush_email_security_batch(conn, &mut es_batch)?;
-    }
-    Ok(())
+    atomic(conn, || {
+        flush_dns_batch(conn, batch)?;
+        flush_email_security_batch(conn, &mut es_batch)
+    })
 }
 
 fn flush_dns_batch(conn: &rusqlite::Connection, batch: &mut Vec<DnsRow>) -> Result<()> {
-    let mut sql = String::from("BEGIN;\n");
+    let mut sql = String::new();
     for row in batch.iter() {
         sql.push_str(&format!(
             "INSERT INTO dns_info (
@@ -572,8 +443,24 @@ fn flush_dns_batch(conn: &rusqlite::Connection, batch: &mut Vec<DnsRow>) -> Resu
             sql_string_list(&row.txt_all),
         ));
     }
-    sql.push_str("COMMIT;");
-    conn.execute_batch(&sql)?;
+    atomic(conn, || Ok(conn.execute_batch(&sql)?))?;
     batch.clear();
     Ok(())
+}
+
+#[cfg(test)]
+mod flush_tests {
+    use super::*;
+
+    #[test]
+    fn resolved_at_rolls_back_when_email_security_cannot_be_written() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        crate::schema::ensure_schema(&conn).unwrap();
+        conn.execute_batch("DROP VIEW risk_score; DROP TABLE email_security;").unwrap();
+        let mut row = dns_timeout_row("a.ch".into());
+        row.email_security = Some(EmailSecurityRow { domain: "a.ch".into(), ..Default::default() });
+        assert!(flush_dns_and_email_batch(&conn, &mut vec![row]).is_err());
+        let n: i64 = conn.query_row("SELECT COUNT(*) FROM dns_info", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 0);
+    }
 }

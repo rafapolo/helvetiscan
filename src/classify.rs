@@ -107,8 +107,7 @@ pub(crate) async fn cmd_classify(db: PathBuf) -> Result<()> {
     let mut classified = 0usize;
     let mut by_sector: std::collections::HashMap<&'static str, usize> = std::collections::HashMap::new();
 
-    conn.execute_batch("BEGIN")?;
-    {
+    crate::shared::atomic(&conn, || {
         let mut stmt = conn.prepare(
             "INSERT INTO domain_classification (domain, sector, subsector, source, confidence)
              VALUES (?1, ?2, ?3, 'keyword', ?4)
@@ -132,8 +131,8 @@ pub(crate) async fn cmd_classify(db: PathBuf) -> Result<()> {
                 *by_sector.entry(sector).or_insert(0) += 1;
             }
         }
-    }
-    conn.execute_batch("COMMIT")?;
+        Ok(())
+    })?;
 
     eprintln!("classify: {classified}/{total} domains classified");
     let mut sectors: Vec<_> = by_sector.iter().collect();

@@ -8,13 +8,11 @@ use std::time::Duration;
 use anyhow::{anyhow, Context, Result};
 use hickory_resolver::proto::rr::RecordType;
 use hickory_resolver::TokioResolver;
-use tokio::sync::{mpsc, Semaphore};
-use tokio::task::JoinSet;
+use tokio::sync::mpsc;
 
 use crate::shared::{
-    build_default_resolver, progress_reporter, sanitize_domain,
-    Progress, SubdomainRow,
-    DISPATCH_BATCH_SIZE, DISPATCH_BATCH_SLEEP,
+    build_default_resolver, dispatch, feed, finish_stage, progress_reporter, sanitize_domain,
+    shutdown_on_signal, Progress, SubdomainRow, RESOLVE_TIMEOUT,
 };
 use crate::dns_scan::{collect_ip_strings, collect_lookup_strings};
 use crate::SubdomainsArgs;
@@ -35,12 +33,15 @@ use crate::SubdomainsArgs;
 enum Breaker {
     Closed,
     Open { until: tokio::time::Instant },
-    /// One probe request is in flight; everyone else keeps skipping until it reports back.
-    HalfOpen,
+    /// One probe request is in flight; everyone else keeps skipping until it reports back, or until
+    /// `lease` runs out because the probing task was dropped mid-request.
+    HalfOpen { lease: tokio::time::Instant },
 }
 
 /// Cap on how long a task may queue for a crt.sh slot before giving up on CT for that domain.
 const CT_MAX_QUEUE_WAIT: Duration = Duration::from_secs(2);
+/// Longer than the crt.sh client's 30s timeout, so a live probe always reports back first.
+const CT_PROBE_LEASE: Duration = Duration::from_secs(60);
 const CT_COOLDOWN_START: Duration = Duration::from_secs(60);
 const CT_COOLDOWN_MAX: Duration = Duration::from_secs(30 * 60);
 
@@ -50,6 +51,16 @@ struct CtStats {
     rate_limited: AtomicU64,
     skipped: AtomicU64,
     failed: AtomicU64,
+}
+
+/// What the breaker says to one caller.
+#[derive(PartialEq, Eq)]
+enum Admission {
+    /// Closed: take a pacing slot.
+    Queue,
+    /// This caller is the probe.
+    Probe,
+    Skip,
 }
 
 struct CrtShPacer {
@@ -77,19 +88,10 @@ impl CrtShPacer {
     /// Wait for a crt.sh slot. Returns `false` when the caller should skip CT for this domain
     /// (breaker open, or the pacing queue is already longer than `CT_MAX_QUEUE_WAIT`).
     async fn throttle(&self) -> bool {
-        {
-            let mut g = self.breaker.lock().unwrap_or_else(|e| e.into_inner());
-            match g.0 {
-                Breaker::Open { until } if tokio::time::Instant::now() >= until => {
-                    g.0 = Breaker::HalfOpen; // this caller is the probe
-                    return true;
-                }
-                Breaker::Open { .. } | Breaker::HalfOpen => {
-                    self.stats.skipped.fetch_add(1, Ordering::Relaxed);
-                    return false;
-                }
-                Breaker::Closed => {}
-            }
+        match self.admit() {
+            Admission::Probe => return true,
+            Admission::Skip => return false,
+            Admission::Queue => {}
         }
         let Some(interval) = self.interval else { return true };
         let scheduled = {
@@ -104,13 +106,45 @@ impl CrtShPacer {
             scheduled
         };
         tokio::time::sleep_until(scheduled).await;
-        true
+        // The breaker may have opened while this caller was queued.
+        self.admit() != Admission::Skip
+    }
+
+    fn admit(&self) -> Admission {
+        let mut g = self.breaker.lock().unwrap_or_else(|e| e.into_inner());
+        let now = tokio::time::Instant::now();
+        match g.0 {
+            Breaker::Closed => Admission::Queue,
+            Breaker::Open { until: ready } | Breaker::HalfOpen { lease: ready } if now >= ready => {
+                g.0 = Breaker::HalfOpen { lease: now + CT_PROBE_LEASE };
+                Admission::Probe
+            }
+            Breaker::Open { .. } | Breaker::HalfOpen { .. } => {
+                self.stats.skipped.fetch_add(1, Ordering::Relaxed);
+                Admission::Skip
+            }
+        }
     }
 
     fn report_ok(&self) {
         self.stats.ok.fetch_add(1, Ordering::Relaxed);
         let mut g = self.breaker.lock().unwrap_or_else(|e| e.into_inner());
-        *g = (Breaker::Closed, CT_COOLDOWN_START);
+        // Open: this answers a request sent before the 429 that tripped the breaker, so it says
+        // nothing about now. Only a probe may close it.
+        if !matches!(g.0, Breaker::Open { .. }) {
+            *g = (Breaker::Closed, CT_COOLDOWN_START);
+        }
+    }
+
+    /// Timeout, 5xx or unreadable body. While closed it is just one lost lookup; from the probe it
+    /// means crt.sh is still not healthy, so wait out another cooldown.
+    fn report_failed(&self) {
+        self.stats.failed.fetch_add(1, Ordering::Relaxed);
+        let mut g = self.breaker.lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(g.0, Breaker::HalfOpen { .. }) {
+            g.0 = Breaker::Open { until: tokio::time::Instant::now() + g.1 };
+            g.1 = (g.1 * 2).min(CT_COOLDOWN_MAX);
+        }
     }
 
     fn report_rate_limited(&self, retry_after: Option<Duration>) {
@@ -239,35 +273,8 @@ pub(crate) async fn cmd_subdomains(
         move || writer_loop_subdomains(db_path, result_rx, progress, done_tx, batch_size)
     });
 
-    let mut shutdown_rx = match ext_shutdown_rx {
-        Some(rx) => rx,
-        None => {
-            let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-            tokio::spawn(async move {
-                crate::shared::wait_for_shutdown_signal().await;
-                let _ = shutdown_tx.send(true);
-            });
-            shutdown_rx
-        }
-    };
-
-    let dispatcher_cancel_rx = shutdown_rx.clone();
-    let reader_handle = tokio::spawn({
-        let progress = progress.clone();
-        async move {
-            for domain in pending {
-                tokio::select! {
-                    biased;
-                    _ = shutdown_rx.changed() => break,
-                    result = work_tx.send(domain) => {
-                        if result.is_err() { break; }
-                        progress.enqueued.fetch_add(1, Ordering::Relaxed);
-                    }
-                }
-            }
-            Ok::<(), anyhow::Error>(())
-        }
-    });
+    let shutdown_rx = ext_shutdown_rx.unwrap_or_else(shutdown_on_signal);
+    let reader_handle = tokio::spawn(feed(pending, work_tx, progress.clone(), shutdown_rx.clone()));
 
     let progress_handle = if args.quiet || !own_progress {
         drop(done_rx);
@@ -289,108 +296,29 @@ pub(crate) async fn cmd_subdomains(
             .build()
             .context("build crt.sh HTTP client")?,
     );
-    let dispatcher_handle = tokio::spawn(dispatcher_loop_subdomains(
+    // CT (2s queue + 30s request) and DNS discovery run side by side; the cap covers their sum.
+    let item_cap = RESOLVE_TIMEOUT + args.axfr_budget + Duration::from_secs(40);
+    let axfr_budget = args.axfr_budget;
+    let resolver = Arc::new(resolver);
+    let dispatcher_handle = tokio::spawn(dispatch(
         work_rx,
         result_tx,
-        Semaphore::new(args.concurrency),
-        resolver,
         args.concurrency,
-        dispatcher_cancel_rx,
-        ct_client,
-        pacer,
-        args.axfr_budget,
+        item_cap,
+        shutdown_rx,
+        move |domain: String| {
+            probe_subdomains(resolver.clone(), domain, ct_client.clone(), pacer.clone(), axfr_budget)
+        },
+        |_| None,
     ));
-
-    reader_handle.await.context("subdomains reader task panicked")?.context("subdomains reader failed")?;
-    dispatcher_handle.await.context("subdomains dispatcher task panicked")?.context("subdomains dispatcher failed")?;
-    writer_handle.await.context("subdomains writer task panicked")?.context("subdomains writer failed")?;
-
-    if let Some(h) = progress_handle {
-        h.abort();
-        let _ = h.await;
-    }
+    let finished =
+        finish_stage("subdomains", reader_handle, dispatcher_handle, writer_handle, progress_handle).await;
 
     timing_report();
     if !args.quiet {
         eprintln!("{}", pacer_for_report.report());
     }
-
-    Ok(())
-}
-
-#[allow(clippy::too_many_arguments)] // wiring for the concurrent dispatcher; a param struct would only obscure it
-async fn dispatcher_loop_subdomains(
-    mut work_rx: mpsc::Receiver<String>,
-    result_tx: mpsc::Sender<SubdomainRow>,
-    sem: Semaphore,
-    resolver: TokioResolver,
-    max_concurrency: usize,
-    mut cancel_rx: tokio::sync::watch::Receiver<bool>,
-    client: Arc<reqwest::Client>,
-    pacer: Arc<CrtShPacer>,
-    axfr_budget: Duration,
-) -> Result<()> {
-    let sem = Arc::new(sem);
-    let resolver = Arc::new(resolver);
-    let mut joinset = JoinSet::<()>::new();
-    let mut batch = Vec::with_capacity(DISPATCH_BATCH_SIZE);
-    let mut cancelled = false;
-
-    loop {
-        let domain = tokio::select! {
-            biased;
-            _ = cancel_rx.changed() => { cancelled = true; break; }
-            maybe = work_rx.recv() => match maybe { Some(d) => d, None => break },
-        };
-        if result_tx.is_closed() { break; }
-        batch.push(domain);
-        if batch.len() < DISPATCH_BATCH_SIZE { continue; }
-
-        for domain in batch.drain(..) {
-            let permit = sem.clone().acquire_owned().await.context("semaphore closed")?;
-            let resolver = resolver.clone();
-            let tx = result_tx.clone();
-            let client = client.clone();
-            let pacer = pacer.clone();
-
-            joinset.spawn(async move {
-                let _permit = permit;
-                let row = probe_subdomains(resolver, domain, client, pacer, axfr_budget).await;
-                let _ = tx.send(row).await;
-            });
-
-            while joinset.len() >= max_concurrency {
-                if joinset.join_next().await.is_none() { break; }
-            }
-        }
-
-        tokio::time::sleep(DISPATCH_BATCH_SLEEP).await;
-    }
-
-    if !cancelled {
-        for domain in batch.drain(..) {
-            let permit = sem.clone().acquire_owned().await.context("semaphore closed")?;
-            let resolver = resolver.clone();
-            let tx = result_tx.clone();
-            let client = client.clone();
-            let pacer = pacer.clone();
-
-            joinset.spawn(async move {
-                let _permit = permit;
-                let row = probe_subdomains(resolver, domain, client, pacer, axfr_budget).await;
-                let _ = tx.send(row).await;
-            });
-
-            while joinset.len() >= max_concurrency {
-                if joinset.join_next().await.is_none() { break; }
-            }
-        }
-
-        while joinset.join_next().await.is_some() {}
-    }
-
-    drop(result_tx);
-    Ok(())
+    finished
 }
 
 async fn probe_subdomains(
@@ -451,12 +379,13 @@ async fn dns_discovery(
     axfr_budget: Duration,
 ) -> (Vec<String>, Vec<String>) {
     // NS and MX resolve concurrently; NS feeds both the AXFR attempt and harvest.
-    let (ns_result, mx_result) = tokio::join!(
-        collect_lookup_strings(resolver, domain, RecordType::NS),
-        collect_lookup_strings(resolver, domain, RecordType::MX),
-    );
-    let ns_list = ns_result.unwrap_or_default();
-    let mx_list = mx_result.unwrap_or_default();
+    let lookup = |record_type| async move {
+        match tokio::time::timeout(RESOLVE_TIMEOUT, collect_lookup_strings(resolver, domain, record_type)).await {
+            Ok(Ok(names)) => names,
+            _ => Vec::new(),
+        }
+    };
+    let (ns_list, mx_list) = tokio::join!(lookup(RecordType::NS), lookup(RecordType::MX));
 
     // AXFR attempt, capped by a single overall deadline instead of letting
     // per-NS connect/read timeouts multiply across every nameserver serially.
@@ -654,7 +583,7 @@ async fn fetch_ct_subdomains(domain: &str, client: &reqwest::Client, pacer: &Crt
             return vec![];
         }
         CtOutcome::Failed => {
-            pacer.stats.failed.fetch_add(1, Ordering::Relaxed);
+            pacer.report_failed();
             return vec![];
         }
     };
@@ -715,8 +644,7 @@ fn flush_subdomains_batch(conn: &rusqlite::Connection, batch: &mut Vec<Subdomain
         batch.clear();
         return Ok(());
     }
-    conn.execute_batch("BEGIN")?;
-    {
+    crate::shared::atomic(conn, || {
         let mut stmt = conn.prepare(
             "INSERT INTO subdomains (domain, subdomain, source, discovered_at)
              VALUES (?1, ?2, ?3, datetime('now'))
@@ -731,8 +659,8 @@ fn flush_subdomains_batch(conn: &rusqlite::Connection, batch: &mut Vec<Subdomain
                 ])?;
             }
         }
-    }
-    conn.execute_batch("COMMIT")?;
+        Ok(())
+    })?;
     batch.clear();
     Ok(())
 }
@@ -869,5 +797,41 @@ mod tests {
             )
             .unwrap();
         assert_eq!(count, 1, "ON CONFLICT DO NOTHING should prevent duplicates");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn breaker_recovers_when_the_probe_never_reports_back() {
+        // specs/tla/CtBreaker.bug_meio_aberto: the probing task was dropped mid-request.
+        let p = CrtShPacer::new(0.0);
+        p.report_rate_limited(None);
+        tokio::time::advance(CT_COOLDOWN_START + Duration::from_secs(1)).await;
+        assert!(p.throttle().await); // probe, never reports
+        assert!(!p.throttle().await);
+        tokio::time::advance(Duration::from_secs(3600)).await;
+        assert!(p.throttle().await, "a lost probe must not disable CT for the rest of the run");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn breaker_stays_open_on_a_late_ok_from_before_the_429() {
+        // specs/tla/CtBreaker.bug_ok_atrasado
+        let p = CrtShPacer::new(0.0);
+        assert!(p.throttle().await); // request A, slow
+        p.report_rate_limited(None); // request B trips the breaker
+        p.report_ok(); // A finally answers
+        assert!(!p.throttle().await, "only a probe may close an open breaker");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn breaker_retries_after_a_failed_probe() {
+        let p = CrtShPacer::new(0.0);
+        p.report_rate_limited(None); // next cooldown: 120s
+        tokio::time::advance(CT_COOLDOWN_START + Duration::from_secs(1)).await;
+        assert!(p.throttle().await); // probe
+        p.report_failed(); // timeout / 5xx
+        assert!(!p.throttle().await);
+        tokio::time::advance(CT_COOLDOWN_START * 2 + Duration::from_secs(1)).await;
+        assert!(p.throttle().await, "a new probe must go out after the cooldown");
+        p.report_ok();
+        assert!(p.throttle().await);
     }
 }

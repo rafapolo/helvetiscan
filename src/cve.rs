@@ -1329,11 +1329,14 @@ pub(crate) fn cmd_refilter_cves(db: PathBuf) -> Result<()> {
 
     // `legacy_alter_table=ON` stops the RENAME from validating dependent objects mid-swap: the
     // `risk_score` view references `cve_matches`, which is momentarily absent between the DROP
-    // and the RENAME, and the modern ALTER path would otherwise abort on it.
+    // and the RENAME, and the modern ALTER path would otherwise abort on it. One transaction, so a
+    // crash between the two cannot lose the table.
     conn.execute_batch(
         "PRAGMA legacy_alter_table=ON;
+         BEGIN IMMEDIATE;
          DROP TABLE cve_matches;
          ALTER TABLE cve_matches_refiltered RENAME TO cve_matches;
+         COMMIT;
          PRAGMA legacy_alter_table=OFF;",
     )?;
     conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;

@@ -5,7 +5,15 @@ use anyhow::{anyhow, Context, Result};
 use crate::shared::sanitize_domain;
 use crate::InitArgs;
 
+/// Create/upgrade the schema in one write-locked transaction. Several stages run this at the same
+/// time against one database (monthly.sh), and every migration is "column missing? then add it":
+/// unlocked, two processes can both decide to add it, or a crash can leave half of them added
+/// (specs/tla/SchemaMigration.tla).
 pub(crate) fn ensure_schema(conn: &rusqlite::Connection) -> Result<()> {
+    crate::shared::atomic_write(conn, || apply_schema(conn))
+}
+
+fn apply_schema(conn: &rusqlite::Connection) -> Result<()> {
     conn.execute_batch(
         "
         CREATE TABLE IF NOT EXISTS domains (
@@ -469,7 +477,7 @@ pub(crate) fn migrate_ports_info(conn: &rusqlite::Connection) -> Result<()> {
             (8080,  "http-alt",     "p8080"),
             (8443,  "https-alt",    "p8443"),
         ];
-        let mut backfill = String::from("BEGIN;\n");
+        let mut backfill = String::new();
         for (port, service, col) in pairs {
             backfill.push_str(&format!(
                 "INSERT INTO ports_info (domain, port, service, open, ip, scanned_at)
@@ -478,7 +486,6 @@ pub(crate) fn migrate_ports_info(conn: &rusqlite::Connection) -> Result<()> {
                  ON CONFLICT (domain, port) DO NOTHING;\n"
             ));
         }
-        backfill.push_str("COMMIT;");
         conn.execute_batch(&backfill)?;
         conn.execute_batch("DROP TABLE IF EXISTS ports_info_legacy;")?;
     }
@@ -727,14 +734,12 @@ pub(crate) fn cmd_init(args: InitArgs) -> Result<()> {
 
 /// Returns the number of rows actually inserted (0 for domains already present).
 fn flush_domain_init_batch(conn: &rusqlite::Connection, domains: &[String]) -> Result<u64> {
-    conn.execute_batch("BEGIN")?;
-    let mut inserted = 0u64;
-    {
+    crate::shared::atomic(conn, || {
+        let mut inserted = 0u64;
         let mut stmt = conn.prepare("INSERT OR IGNORE INTO domains (domain) VALUES (?1)")?;
         for domain in domains {
             inserted += stmt.execute(rusqlite::params![domain.as_str()])? as u64;
         }
-    }
-    conn.execute_batch("COMMIT")?;
-    Ok(inserted)
+        Ok(inserted)
+    })
 }

@@ -1,15 +1,19 @@
 use std::fmt;
+use std::future::Future;
 use std::net::SocketAddr;
-use std::sync::atomic::AtomicU64;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
+use anyhow::{bail, Context, Result};
 use hickory_resolver::config::{ResolverConfig, CLOUDFLARE};
 use hickory_resolver::net::runtime::TokioRuntimeProvider;
 use hickory_resolver::net::NetError;
 use hickory_resolver::TokioResolver;
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use chrono::NaiveDate;
+use tokio::sync::{mpsc, watch, OwnedSemaphorePermit, Semaphore};
+use tokio::task::{JoinHandle, JoinSet};
 
 // ---- Constants ----
 
@@ -265,6 +269,158 @@ impl Progress {
     }
 }
 
+// ---- Scan pipeline plumbing ----
+//
+// One reader/dispatcher/shutdown implementation for every scan stage. The protocol (what counts
+// as finished, what a cancel may interrupt, why each task needs a wall-clock cap) is model-checked
+// in specs/tla/ScanPipeline.tla.
+
+/// Wall-clock cap on one "domain -> first IP" lookup. hickory's own per-query timeout did not stop
+/// lookups from hanging forever in 2026-12 (see `dns_scan::DNS_DOMAIN_TIMEOUT`).
+pub(crate) const RESOLVE_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Slack added to a stage's `item_cap` on top of the sum of its own timeouts, so scheduling delay
+/// on a loaded host never turns a slow but valid domain into a capped one.
+pub(crate) const CAP_HEADROOM: Duration = Duration::from_secs(60);
+
+/// Resolves once cancellation is requested. Pends forever if the sender goes away without ever
+/// cancelling: a dropped sender is not a cancel.
+pub(crate) async fn cancelled(rx: &mut watch::Receiver<bool>) {
+    if rx.wait_for(|c| *c).await.is_err() {
+        std::future::pending::<()>().await;
+    }
+}
+
+/// Cancellation channel for a stage run on its own (outside `full`), tripped by Ctrl+C/SIGTERM.
+pub(crate) fn shutdown_on_signal() -> watch::Receiver<bool> {
+    let (tx, rx) = watch::channel(false);
+    tokio::spawn(async move {
+        wait_for_shutdown_signal().await;
+        let _ = tx.send(true);
+    });
+    rx
+}
+
+/// Feed `items` into the work channel. Returns `false` if it stopped before handing over all of
+/// them, which the caller must treat as an interrupted stage: on a cancel the dispatcher may see
+/// only a closed channel and believe the work simply ran out.
+pub(crate) async fn feed<T>(
+    items: Vec<T>,
+    work_tx: mpsc::Sender<T>,
+    progress: Arc<Progress>,
+    mut cancel_rx: watch::Receiver<bool>,
+) -> bool {
+    for item in items {
+        tokio::select! {
+            biased;
+            _ = cancelled(&mut cancel_rx) => return false,
+            sent = work_tx.send(item) => {
+                if sent.is_err() { return false; }
+                progress.enqueued.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+    true
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct DispatchOutcome {
+    /// Every item received was run to the end (false: cancelled, or the writer died).
+    pub(crate) completed: bool,
+    /// Items that hit `item_cap` in a stage with no way to record a timeout; they stay pending.
+    pub(crate) skipped: u64,
+}
+
+/// Run `run(item)` for every item, at most `max_inflight` at a time, sending each row to the
+/// writer. Starts are paced at `DISPATCH_BATCH_SIZE` per `DISPATCH_BATCH_SLEEP`.
+///
+/// `item_cap` bounds every task, so no remote host can hold a slot forever; it is a backstop and
+/// must exceed the sum of the stage's own timeouts. `on_timeout` builds the row for an item that
+/// hits it, or `None` to leave the item pending. A cancel interrupts any await in here and aborts
+/// the in-flight tasks, whose domains stay pending.
+pub(crate) async fn dispatch<T, R, F, Fut>(
+    mut work_rx: mpsc::Receiver<T>,
+    result_tx: mpsc::Sender<R>,
+    max_inflight: usize,
+    item_cap: Duration,
+    mut cancel_rx: watch::Receiver<bool>,
+    run: F,
+    on_timeout: fn(T) -> Option<R>,
+) -> DispatchOutcome
+where
+    T: Clone + Send + 'static,
+    R: Send + 'static,
+    F: Fn(T) -> Fut,
+    Fut: Future<Output = R> + Send + 'static,
+{
+    let skipped = Arc::new(AtomicU64::new(0));
+    let mut tasks = JoinSet::<()>::new();
+    let completed = tokio::select! {
+        biased;
+        _ = cancelled(&mut cancel_rx) => false,
+        done = async {
+            let mut burst = 0usize;
+            while let Some(item) = work_rx.recv().await {
+                if result_tx.is_closed() { return false; }
+                while tasks.len() >= max_inflight {
+                    tasks.join_next().await;
+                }
+                let work = run(item.clone());
+                let tx = result_tx.clone();
+                let skipped = skipped.clone();
+                tasks.spawn(async move {
+                    let row = match tokio::time::timeout(item_cap, work).await {
+                        Ok(row) => Some(row),
+                        Err(_) => on_timeout(item),
+                    };
+                    match row {
+                        Some(row) => { let _ = tx.send(row).await; }
+                        None => { skipped.fetch_add(1, Ordering::Relaxed); }
+                    }
+                });
+                burst += 1;
+                if burst == DISPATCH_BATCH_SIZE {
+                    burst = 0;
+                    tokio::time::sleep(DISPATCH_BATCH_SLEEP).await;
+                }
+            }
+            while tasks.join_next().await.is_some() {}
+            true
+        } => done,
+    };
+    if !completed {
+        tasks.shutdown().await;
+    }
+    DispatchOutcome { completed, skipped: skipped.load(Ordering::Relaxed) }
+}
+
+/// Join a stage's three halves. Everything already fetched is flushed by the writer either way,
+/// but an interrupted stage returns `Err`: exit code 0 is what makes monthly.sh mark the stage
+/// `.done` and never come back to the domains still pending.
+pub(crate) async fn finish_stage(
+    stage: &str,
+    reader: JoinHandle<bool>,
+    dispatcher: JoinHandle<DispatchOutcome>,
+    writer: JoinHandle<Result<()>>,
+    reporter: Option<JoinHandle<()>>,
+) -> Result<()> {
+    let fed = reader.await.with_context(|| format!("{stage} reader task panicked"))?;
+    let outcome = dispatcher.await.with_context(|| format!("{stage} dispatcher task panicked"))?;
+    let written = writer.await.with_context(|| format!("{stage} writer task panicked"))?;
+    if let Some(h) = reporter {
+        h.abort();
+        let _ = h.await;
+    }
+    written.with_context(|| format!("{stage} writer failed"))?;
+    if outcome.skipped > 0 {
+        eprintln!("{stage}: {} item(s) hit the time cap and stay pending", outcome.skipped);
+    }
+    if !(fed && outcome.completed) {
+        bail!("{stage}: interrupted before finishing; unscanned domains stay pending, re-run to resume");
+    }
+    Ok(())
+}
+
 // ---- Adaptive concurrency ----
 //
 // Every scan module fans out over a fixed `tokio::sync::Semaphore` sized to its own
@@ -296,10 +452,6 @@ impl Progress {
 // the exact same `Semaphore::new(args.concurrency)` + `acquire_owned()` pattern, so adopting
 // this there is a mechanical swap once this primitive has run for real on a live pipeline.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
-
-use tokio::sync::Semaphore;
-
 /// 1-minute load average ceiling the adaptive limiter tries to stay under.
 const LOAD_TARGET: f64 = 0.9;
 /// CPU busy% ceiling (Linux only) — a fast-reacting backstop for when load average hasn't
@@ -319,6 +471,9 @@ const ADAPT_INTERVAL: Duration = Duration::from_secs(3);
 pub(crate) struct AdaptiveSemaphore {
     sem: Arc<Semaphore>,
     current: AtomicUsize,
+    /// Permits cut by a shrink while they were in use: each is destroyed when released instead of
+    /// going back to the pool (or straight to a waiter). See specs/tla/AdaptiveSemaphore.tla.
+    debt: AtomicUsize,
     floor: usize,
     ceiling: usize,
     label: &'static str,
@@ -337,13 +492,14 @@ impl AdaptiveSemaphore {
         let this = Arc::new(Self {
             sem: Arc::new(Semaphore::new(floor)),
             current: AtomicUsize::new(floor),
+            debt: AtomicUsize::new(0),
             floor,
             ceiling,
             label,
             attempts: AtomicU64::new(0),
             errors: AtomicU64::new(0),
         });
-        Arc::clone(&this).spawn_scaler();
+        Self::spawn_scaler(&this);
         this
     }
 
@@ -358,50 +514,87 @@ impl AdaptiveSemaphore {
         }
     }
 
-    fn spawn_scaler(self: Arc<Self>) {
-        if self.floor >= self.ceiling {
+    /// Take `cut` permits out of circulation. Idle ones go now; a saturated stage has none idle
+    /// (a released permit passes straight to the next waiter), so the rest become debt.
+    fn shrink(&self, cut: usize) {
+        let idle = self.sem.forget_permits(cut);
+        self.debt.fetch_add(cut - idle, Ordering::Relaxed);
+        self.current.fetch_sub(cut, Ordering::Relaxed);
+    }
+
+    fn grow(&self, grow: usize) {
+        // Cancelling debt already restores capacity; only the remainder needs new permits.
+        let mut forgiven = 0;
+        while forgiven < grow && self.pay_debt() {
+            forgiven += 1;
+        }
+        self.sem.add_permits(grow - forgiven);
+        self.current.fetch_add(grow, Ordering::Relaxed);
+    }
+
+    /// Settle one unit of debt, if any is owed.
+    #[allow(deprecated)] // renamed to try_update in recent std; this name builds on older stables too
+    fn pay_debt(&self) -> bool {
+        self.debt
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |d| d.checked_sub(1))
+            .is_ok()
+    }
+
+    fn spawn_scaler(this: &Arc<Self>) {
+        if this.floor >= this.ceiling {
             return; // nothing to adapt — ceiling too small to bother scaling
         }
+        // Weak: the scaler must not outlive the stage that owns the limiter.
+        let weak: Weak<Self> = Arc::downgrade(this);
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(ADAPT_INTERVAL);
             let mut prev_jiffies = read_cpu_jiffies();
             loop {
                 tick.tick().await;
+                let Some(this) = weak.upgrade() else { return };
                 let load1 = load_average_1m();
                 let cpu_pct = read_cpu_jiffies().and_then(|now| {
                     let pct = prev_jiffies.and_then(|prev| cpu_busy_pct(prev, now));
                     prev_jiffies = Some(now);
                     pct
                 });
-                let attempts = self.attempts.swap(0, Ordering::Relaxed);
-                let errors = self.errors.swap(0, Ordering::Relaxed);
+                let attempts = this.attempts.swap(0, Ordering::Relaxed);
+                let errors = this.errors.swap(0, Ordering::Relaxed);
                 let net_error_pct = (attempts >= MIN_SAMPLES_FOR_ERROR_SIGNAL)
                     .then(|| 100.0 * errors as f64 / attempts as f64);
 
-                let cur = self.current.load(Ordering::Relaxed);
-                match decide_scale(cur, self.floor, self.ceiling, load1, cpu_pct, net_error_pct) {
-                    ScaleAction::Shrink(cut) => {
-                        let forgotten = self.sem.forget_permits(cut);
-                        if forgotten > 0 {
-                            self.current.fetch_sub(forgotten, Ordering::Relaxed);
-                        }
-                    }
-                    ScaleAction::Grow(grow) => {
-                        self.sem.add_permits(grow);
-                        self.current.fetch_add(grow, Ordering::Relaxed);
-                    }
+                let cur = this.current.load(Ordering::Relaxed);
+                match decide_scale(cur, this.floor, this.ceiling, load1, cpu_pct, net_error_pct) {
+                    ScaleAction::Shrink(cut) => this.shrink(cut),
+                    ScaleAction::Grow(grow) => this.grow(grow),
                     ScaleAction::Hold => {}
                 }
-                let _ = self.label; // reserved for future verbose/debug logging
+                let _ = this.label; // reserved for future verbose/debug logging
             }
         });
     }
 
-    pub(crate) async fn acquire_owned(self: &Arc<Self>) -> tokio::sync::OwnedSemaphorePermit {
-        Arc::clone(&self.sem)
+    pub(crate) async fn acquire_owned(self: &Arc<Self>) -> AdaptivePermit {
+        let permit = Arc::clone(&self.sem)
             .acquire_owned()
             .await
-            .expect("adaptive semaphore is never closed")
+            .expect("adaptive semaphore is never closed");
+        AdaptivePermit { permit: Some(permit), owner: Arc::clone(self) }
+    }
+}
+
+pub(crate) struct AdaptivePermit {
+    permit: Option<OwnedSemaphorePermit>,
+    owner: Arc<AdaptiveSemaphore>,
+}
+
+impl Drop for AdaptivePermit {
+    fn drop(&mut self) {
+        if let Some(permit) = self.permit.take() {
+            if self.owner.pay_debt() {
+                permit.forget();
+            }
+        }
     }
 }
 
@@ -563,6 +756,40 @@ pub(crate) fn open_db(path: &std::path::Path) -> rusqlite::Result<rusqlite::Conn
         PRAGMA cache_size=-32768;
     ")?;
     Ok(conn)
+}
+
+/// Run `f` as one all-or-nothing unit; nests, so a flush built from smaller flushes commits once.
+/// A stage's "scanned at" marker must commit together with every row it vouches for: a crash in
+/// between would leave the domain marked done with those rows missing for good
+/// (specs/tla/ScanPipeline.tla, `CrashSafe`).
+pub(crate) fn atomic<T>(conn: &rusqlite::Connection, f: impl FnOnce() -> Result<T>) -> Result<T> {
+    conn.execute_batch("SAVEPOINT hs_atomic")?;
+    let result = f().and_then(|v| {
+        conn.execute_batch("RELEASE hs_atomic")?;
+        Ok(v)
+    });
+    if result.is_err() {
+        let _ = conn.execute_batch("ROLLBACK TO hs_atomic; RELEASE hs_atomic;");
+    }
+    result
+}
+
+/// `atomic`, but taking SQLite's write lock up front. For check-then-change work (migrations) that
+/// several processes may run at once: a deferred transaction would let two of them pass the check,
+/// and the loser could not wait for the lock after having read.
+pub(crate) fn atomic_write<T>(conn: &rusqlite::Connection, f: impl FnOnce() -> Result<T>) -> Result<T> {
+    if !conn.is_autocommit() {
+        return atomic(conn, f);
+    }
+    conn.execute_batch("BEGIN IMMEDIATE")?;
+    let result = f().and_then(|v| {
+        conn.execute_batch("COMMIT")?;
+        Ok(v)
+    });
+    if result.is_err() {
+        let _ = conn.execute_batch("ROLLBACK");
+    }
+    result
 }
 
 pub(crate) fn sql_int_opt(value: Option<i32>) -> String {
@@ -733,46 +960,67 @@ pub(crate) fn append_error_log(db_path: &std::path::Path, message: &str) {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Signal {
+    Interrupt,
+    Terminate,
+}
+
+/// Wait until shutdown is requested: one SIGTERM at any point, or two Ctrl+C. After that, one more
+/// signal of either kind exits the process on the spot.
+///
+/// tokio keeps its handlers installed for good, so a signal nobody is listening for is swallowed.
+/// Both streams therefore stay open here from start to finish (specs/tla/Shutdown.tla).
 pub(crate) async fn wait_for_shutdown_signal() {
-    // On Unix, SIGTERM triggers an immediate soft kill.
-    // SIGINT (Ctrl+C) requires a second press.
+    let (tx, mut rx) = mpsc::unbounded_channel();
     #[cfg(unix)]
     {
         use tokio::signal::unix::{signal, SignalKind};
-        let sigterm_fired = match signal(SignalKind::terminate()) {
-            Ok(mut sigterm) => {
-                tokio::select! {
-                    _ = tokio::signal::ctrl_c() => false,
-                    _ = sigterm.recv() => true,
-                }
+        for (kind, which) in [
+            (SignalKind::interrupt(), Signal::Interrupt),
+            (SignalKind::terminate(), Signal::Terminate),
+        ] {
+            if let Ok(mut stream) = signal(kind) {
+                let tx = tx.clone();
+                tokio::spawn(async move {
+                    while stream.recv().await.is_some() && tx.send(which).is_ok() {}
+                });
             }
-            Err(_) => {
-                let _ = tokio::signal::ctrl_c().await;
-                false
-            }
-        };
-        if sigterm_fired {
-            return;
         }
     }
     #[cfg(not(unix))]
-    {
-        let _ = tokio::signal::ctrl_c().await;
-    }
+    tokio::spawn(async move {
+        while tokio::signal::ctrl_c().await.is_ok() && tx.send(Signal::Interrupt).is_ok() {}
+    });
 
-    // First Ctrl+C: prompt the user for a second press.
-    eprintln!("\nPress Ctrl+C again to flush and exit...");
-    let _ = tokio::signal::ctrl_c().await;
-    eprintln!("\nflushing batches...");
+    shutdown_requested(&mut rx).await;
+    eprintln!("\nflushing batches... (one more signal exits immediately)");
+    tokio::spawn(async move {
+        if rx.recv().await.is_some() {
+            eprintln!("\nforced exit");
+            std::process::exit(130);
+        }
+    });
+}
+
+async fn shutdown_requested(signals: &mut mpsc::UnboundedReceiver<Signal>) {
+    let mut prompted = false;
+    while let Some(sig) = signals.recv().await {
+        if sig == Signal::Terminate || prompted {
+            return;
+        }
+        prompted = true;
+        eprintln!("\nPress Ctrl+C again to flush and exit...");
+    }
+    // No handler could be installed: never report a shutdown nobody asked for.
+    std::future::pending::<()>().await;
 }
 
 pub(crate) async fn multi_progress_reporter(
-    modules: Vec<(&'static str, std::sync::Arc<Progress>)>,
+    modules: Vec<(&'static str, Arc<Progress>)>,
     interval: std::time::Duration,
     mut done_rx: tokio::sync::oneshot::Receiver<()>,
 ) {
-    use std::sync::atomic::Ordering;
-
     let interval = if interval.is_zero() {
         std::time::Duration::from_secs(1)
     } else {
@@ -838,12 +1086,10 @@ pub(crate) async fn multi_progress_reporter(
 }
 
 pub(crate) async fn progress_reporter(
-    progress: std::sync::Arc<Progress>,
+    progress: Arc<Progress>,
     interval: Duration,
     mut done_rx: tokio::sync::oneshot::Receiver<()>,
 ) {
-    use std::sync::atomic::Ordering;
-
     let interval = if interval.is_zero() {
         Duration::from_secs(1)
     } else {
@@ -1183,5 +1429,168 @@ mod tests {
         // realistic per-domain scan latency, MIN_SAMPLES should be reachable inside one tick
         // for any stage past its floor, or the network signal would never actually engage.
         const { assert!(MIN_SAMPLES_FOR_ERROR_SIGNAL <= 20) };
+    }
+
+    // scan pipeline (specs/tla/ScanPipeline.tla)
+
+    const HUNG: u32 = 0;
+
+    /// Runs items through feed + dispatch; item `HUNG` never finishes on its own.
+    async fn pipeline(
+        items: Vec<u32>,
+        max_inflight: usize,
+        cap: Duration,
+        cancel_rx: watch::Receiver<bool>,
+        on_timeout: fn(u32) -> Option<u32>,
+    ) -> (bool, DispatchOutcome, Vec<u32>) {
+        let (work_tx, work_rx) = mpsc::channel(4);
+        let (result_tx, mut result_rx) = mpsc::channel(4);
+        let progress = Arc::new(Progress::new(items.len() as u64, "ok", "err"));
+        let reader = tokio::spawn(feed(items, work_tx, progress, cancel_rx.clone()));
+        let writer = tokio::spawn(async move {
+            let mut got = Vec::new();
+            while let Some(r) = result_rx.recv().await {
+                got.push(r);
+            }
+            got.sort();
+            got
+        });
+        let outcome = dispatch(
+            work_rx,
+            result_tx,
+            max_inflight,
+            cap,
+            cancel_rx,
+            |n: u32| async move {
+                if n == HUNG {
+                    std::future::pending::<()>().await;
+                }
+                n
+            },
+            on_timeout,
+        )
+        .await;
+        (reader.await.unwrap(), outcome, writer.await.unwrap())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dispatch_runs_everything_even_when_a_task_hangs() {
+        let (_tx, rx) = watch::channel(false);
+        let items: Vec<u32> = (0..600).collect();
+        let (fed, outcome, got) =
+            pipeline(items.clone(), 1, Duration::from_secs(45), rx.clone(), Some).await;
+        assert!(fed);
+        assert_eq!(outcome, DispatchOutcome { completed: true, skipped: 0 });
+        assert_eq!(got, items);
+
+        // A stage that cannot record a timeout leaves the item out and says so.
+        let (_, outcome, got) = pipeline(vec![1, HUNG, 2], 1, Duration::from_secs(45), rx, |_| None).await;
+        assert_eq!(outcome, DispatchOutcome { completed: true, skipped: 1 });
+        assert_eq!(got, [1, 2]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancel_interrupts_a_dispatcher_waiting_for_a_free_slot() {
+        let (tx, rx) = watch::channel(false);
+        let run = tokio::spawn(pipeline(vec![1, HUNG, 2, 3], 1, Duration::from_secs(3600), rx, Some));
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        tx.send(true).unwrap();
+        let (_, outcome, got) = tokio::time::timeout(Duration::from_secs(1), run)
+            .await
+            .expect("cancel must not wait for the hung task")
+            .unwrap();
+        assert!(!outcome.completed);
+        assert_eq!(got, [1]);
+    }
+
+    #[tokio::test]
+    async fn a_dropped_cancel_sender_is_not_a_cancel() {
+        let (tx, rx) = watch::channel(false);
+        drop(tx);
+        let (fed, outcome, got) = pipeline(vec![1, 2, 3], 2, Duration::from_secs(5), rx, Some).await;
+        assert!(fed && outcome.completed);
+        assert_eq!(got, [1, 2, 3]);
+    }
+
+    #[tokio::test]
+    async fn an_interrupted_stage_is_an_error_whoever_noticed_the_cancel() {
+        for (fed, completed, ok) in [(true, true, true), (true, false, false), (false, true, false)] {
+            let result = finish_stage(
+                "test",
+                tokio::spawn(async move { fed }),
+                tokio::spawn(async move { DispatchOutcome { completed, skipped: 0 } }),
+                tokio::spawn(async { Ok(()) }),
+                None,
+            )
+            .await;
+            assert_eq!(result.is_ok(), ok, "fed={fed} completed={completed}");
+        }
+    }
+
+    // shutdown signals (specs/tla/Shutdown.tla)
+
+    #[tokio::test(start_paused = true)]
+    async fn sigterm_counts_even_after_the_first_ctrl_c() {
+        use Signal::{Interrupt, Terminate};
+        for (signals, fires) in [
+            (vec![Terminate], true),
+            (vec![Interrupt], false),
+            (vec![Interrupt, Interrupt], true),
+            (vec![Interrupt, Terminate], true),
+        ] {
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            for s in &signals {
+                tx.send(*s).unwrap();
+            }
+            let got = tokio::time::timeout(Duration::from_secs(1), shutdown_requested(&mut rx)).await;
+            assert_eq!(got.is_ok(), fires, "{signals:?}");
+        }
+    }
+
+    // atomic
+
+    #[test]
+    fn atomic_rolls_back_nested_units_together() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE t (x)").unwrap();
+        let insert = || atomic(&conn, || Ok(conn.execute("INSERT INTO t VALUES (1)", [])?));
+        for wrapper in [atomic::<()>, atomic_write::<()>] {
+            let failed = wrapper(&conn, || {
+                insert()?;
+                bail!("later step failed")
+            });
+            assert!(failed.is_err());
+            assert!(conn.is_autocommit(), "no transaction may be left open");
+        }
+        insert().unwrap();
+        let n: i64 = conn.query_row("SELECT COUNT(*) FROM t", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 1);
+    }
+
+    // AdaptiveSemaphore under saturation (specs/tla/AdaptiveSemaphore.tla)
+
+    #[tokio::test]
+    async fn adaptive_semaphore_shrinks_while_every_permit_is_in_use() {
+        let sem = AdaptiveSemaphore::new(100, "test"); // floor 12
+        sem.grow(8);
+        let mut held: Vec<_> = futures_util::future::join_all((0..20).map(|_| sem.acquire_owned())).await;
+        sem.shrink(8);
+        held.truncate(12); // the 8 released permits settle the debt instead of coming back
+        assert!(sem.sem.try_acquire().is_err());
+        assert_eq!(sem.current.load(Ordering::Relaxed), 12);
+        held.pop();
+        assert_eq!(sem.sem.available_permits(), 1);
+
+        sem.shrink(3); // one idle now, two owed
+        sem.grow(3); // forgives the two, adds one back
+        drop(held);
+        assert_eq!(sem.sem.available_permits(), 12);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn adaptive_semaphore_scaler_stops_with_its_owner() {
+        let weak = Arc::downgrade(&AdaptiveSemaphore::new(100, "test"));
+        tokio::time::sleep(ADAPT_INTERVAL * 2).await;
+        assert!(weak.upgrade().is_none());
     }
 }

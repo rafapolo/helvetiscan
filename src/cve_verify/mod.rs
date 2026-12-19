@@ -22,6 +22,12 @@ use probes::{verify_docker, verify_proftpd, verify_vsftpd};
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const READ_TIMEOUT: Duration = Duration::from_secs(3);
 const HTTP_TIMEOUT: Duration = Duration::from_secs(8);
+/// Generous overall cap on one verify/exploit probe. Each step already has its own connect (5s),
+/// read (3s) or HTTP (8s) timeout, but an aggressive HTTP PoC chains several and a half-open socket
+/// can stall between them, so the realistic worst case is tens of seconds. This backstop sits well
+/// above that: it never fires for a healthy host, it only stops a single stuck one from holding a
+/// concurrency slot for the whole run.
+const PROBE_TASK_CAP: Duration = Duration::from_secs(90);
 const MAX_BODY: usize = 96 * 1024;
 
 /// HTTP-detected technologies. These are verified with a real HTTP(S) request; they are
@@ -1094,10 +1100,29 @@ fn flush_verification_batch(conn: &rusqlite::Connection, batch: &[VerificationRe
             check_method = excluded.check_method,
             proof        = excluded.proof",
     )?;
-    for r in batch {
-        stmt.execute(rusqlite::params![r.domain, r.cve_id, r.verified, r.check_method, r.proof])?;
+    crate::shared::atomic(conn, || {
+        for r in batch {
+            stmt.execute(rusqlite::params![r.domain, r.cve_id, r.verified, r.check_method, r.proof])?;
+        }
+        Ok(())
+    })
+}
+
+/// Drain results into the database. A failed flush ends the stage with an error: swallowing it
+/// would drop the batch and still exit 0.
+fn write_verifications(
+    conn: &rusqlite::Connection,
+    mut rx: tokio::sync::mpsc::Receiver<VerificationResult>,
+) -> Result<()> {
+    let mut batch: Vec<VerificationResult> = Vec::with_capacity(DISPATCH_BATCH_SIZE);
+    while let Some(result) = rx.blocking_recv() {
+        batch.push(result);
+        if batch.len() >= DISPATCH_BATCH_SIZE {
+            flush_verification_batch(conn, &batch).context("flushing verifications")?;
+            batch.clear();
+        }
     }
-    Ok(())
+    flush_verification_batch(conn, &batch).context("flushing verifications")
 }
 
 // ---- Group probing ----
@@ -1186,27 +1211,10 @@ pub(crate) async fn cmd_verify_cves(
     let resolver = build_default_resolver();
     let http_client = Arc::new(build_http_client());
     let semaphore = Arc::new(Semaphore::new(concurrency));
-    let (tx, mut rx) = tokio::sync::mpsc::channel::<VerificationResult>(1024);
+    let (tx, rx) = tokio::sync::mpsc::channel::<VerificationResult>(1024);
 
     let conn2 = crate::shared::open_db(&db).with_context(|| format!("open db {:?}", db))?;
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
-
-    let writer = tokio::task::spawn_blocking(move || {
-        let mut batch: Vec<VerificationResult> = Vec::with_capacity(DISPATCH_BATCH_SIZE);
-        while let Some(result) = rx.blocking_recv() {
-            batch.push(result);
-            if batch.len() >= DISPATCH_BATCH_SIZE {
-                if let Err(e) = flush_verification_batch(&conn2, &batch) {
-                    eprintln!("verify-cves: flush error: {e}");
-                }
-                batch.clear();
-            }
-        }
-        if let Err(e) = flush_verification_batch(&conn2, &batch) {
-            eprintln!("verify-cves: final flush error: {e}");
-        }
-        let _ = done_tx.send(());
-    });
+    let writer = tokio::task::spawn_blocking(move || write_verifications(&conn2, rx));
 
     // One probe per (domain, technology); evaluate every CVE in the group against it.
     let mut groups: std::collections::BTreeMap<(String, String), Vec<VerificationTask>> = std::collections::BTreeMap::new();
@@ -1217,12 +1225,26 @@ pub(crate) async fn cmd_verify_cves(
 
     let resolver = Arc::new(resolver);
     for (_key, tasks) in groups {
+        if tx.is_closed() {
+            break; // the writer failed; its error is returned below
+        }
         let permit = semaphore.clone().acquire_owned().await.unwrap();
         let tx = tx.clone();
         let resolver = resolver.clone();
         let http_client = http_client.clone();
         tokio::spawn(async move {
-            let outcome = probe_group(&tasks[0], &resolver, &http_client, aggressive).await;
+            let outcome = match tokio::time::timeout(
+                PROBE_TASK_CAP,
+                probe_group(&tasks[0], &resolver, &http_client, aggressive),
+            )
+            .await
+            {
+                Ok(o) => o,
+                Err(_) => ProbeOutcome::Unreachable {
+                    method: "timeout".into(),
+                    proof: format!("probe exceeded {PROBE_TASK_CAP:?}"),
+                },
+            };
             for task in &tasks {
                 let (status, method, proof) =
                     evaluate(&outcome, task.affected_from.as_deref(), task.affected_to.as_deref());
@@ -1241,8 +1263,7 @@ pub(crate) async fn cmd_verify_cves(
     }
 
     drop(tx);
-    let _ = done_rx.await;
-    let _ = writer.await;
+    writer.await.context("verification writer panicked")??;
 
     let (confirmed, refuted, unreachable, exploited): (i64, i64, i64, i64) = conn.query_row(
         "SELECT
@@ -1620,32 +1641,25 @@ pub(crate) async fn cmd_exploit_cves(
     }
 
     let conn2 = crate::shared::open_db(&db)?;
-    let (tx, mut rx) = tokio::sync::mpsc::channel::<VerificationResult>(1024);
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+    let (tx, rx) = tokio::sync::mpsc::channel::<VerificationResult>(1024);
 
-    let writer = tokio::task::spawn_blocking(move || {
-        let mut batch: Vec<VerificationResult> = Vec::with_capacity(DISPATCH_BATCH_SIZE);
-        while let Some(result) = rx.blocking_recv() {
-            batch.push(result);
-            if batch.len() >= DISPATCH_BATCH_SIZE {
-                if let Err(e) = flush_verification_batch(&conn2, &batch) {
-                    eprintln!("exploit-cves: flush error: {e}");
-                }
-                batch.clear();
-            }
-        }
-        if let Err(e) = flush_verification_batch(&conn2, &batch) {
-            eprintln!("exploit-cves: final flush error: {e}");
-        }
-        let _ = done_tx.send(());
-    });
+    let writer = tokio::task::spawn_blocking(move || write_verifications(&conn2, rx));
 
     for task in tasks {
+        if tx.is_closed() {
+            break; // the writer failed; its error is returned below
+        }
         let permit = semaphore.clone().acquire_owned().await.unwrap();
         let tx = tx.clone();
         tokio::spawn(async move {
             let exploit_fn = exploit_for_technology(task.ip, &task.technology, task.port).unwrap();
-            let outcome = exploit_fn.await;
+            let outcome = match tokio::time::timeout(PROBE_TASK_CAP, exploit_fn).await {
+                Ok(o) => o,
+                Err(_) => ProbeOutcome::Unreachable {
+                    method: "timeout".into(),
+                    proof: format!("exploit exceeded {PROBE_TASK_CAP:?}"),
+                },
+            };
             for cve_id in task.cve_ids {
                 let (status, method, proof) = evaluate(&outcome, None, None);
                 let _ = tx
@@ -1663,8 +1677,7 @@ pub(crate) async fn cmd_exploit_cves(
     }
 
     drop(tx);
-    let _ = done_rx.await;
-    let _ = writer.await;
+    writer.await.context("verification writer panicked")??;
 
     let stats: (i64, i64, i64, i64) = conn.query_row(
         "SELECT
@@ -2038,5 +2051,22 @@ mod tests {
         { crate::cve::populate_domain_technologies(&conn).unwrap(); crate::cve::run_cve_matching(&conn).unwrap() };
         let tasks = load_http_pending_verifications(&conn, false, 30, 0.0).unwrap();
         assert!(tasks.iter().any(|t| t.technology == "apache"), "expected apache http task");
+    }
+
+    #[test]
+    fn a_failed_verification_flush_is_an_error_not_a_lost_batch() {
+        let conn = in_memory_db();
+        conn.execute_batch("DROP TABLE cve_verifications").unwrap();
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        tx.try_send(VerificationResult {
+            domain: "a.ch".into(),
+            cve_id: "CVE-2020-0001".into(),
+            verified: 1,
+            check_method: "t".into(),
+            proof: None,
+        })
+        .unwrap();
+        drop(tx);
+        assert!(write_verifications(&conn, rx).is_err());
     }
 }

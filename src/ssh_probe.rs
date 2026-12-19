@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// Overall wall-clock budget for one probe (connect + handshake + one userauth round-trip).
-const PROBE_TIMEOUT: Duration = Duration::from_secs(6);
+pub(crate) const PROBE_TIMEOUT: Duration = Duration::from_secs(6);
 
 struct ProbeHandler {
     host_key: Arc<Mutex<Option<String>>>,

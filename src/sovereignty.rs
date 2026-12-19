@@ -144,7 +144,12 @@ async fn resolve_first_a(resolver: &TokioResolver, hostname: &str) -> Option<IpA
     } else {
         format!("{hostname}.")
     };
-    resolver.lookup_ip(fqdn).await.ok()?.iter().next()
+    tokio::time::timeout(crate::shared::RESOLVE_TIMEOUT, resolver.lookup_ip(fqdn))
+        .await
+        .ok()?
+        .ok()?
+        .iter()
+        .next()
 }
 
 pub(crate) async fn cmd_sovereignty(args: SovereigntyArgs) -> Result<()> {

@@ -386,15 +386,22 @@ async fn sample_domains_e2e_scan() {
     let tls_count: i64 = conn
         .query_row("SELECT COUNT(*) FROM tls_info", [], |r| r.get(0))
         .unwrap();
+    // ports_info only holds open ports; the per-domain record is the marker on `domains`.
     let ports_count: i64 = conn
-        .query_row("SELECT COUNT(*) FROM ports_info", [], |r| r.get(0))
+        .query_row("SELECT COUNT(*) FROM domains WHERE ports_scanned_at IS NOT NULL", [], |r| r.get(0))
         .unwrap();
 
-    assert_eq!(domains_count, 25);
-    assert_eq!(http_scanned_count, 25);
-    assert_eq!(dns_count, 25);
-    assert_eq!(tls_count, 25);
-    assert_eq!(ports_count, 25);
+    let expected = fs::read_to_string("data/sample_domains.txt")
+        .unwrap()
+        .lines()
+        .filter(|l| crate::shared::sanitize_domain(l).is_some())
+        .count() as i64;
+    assert!(expected > 0);
+    assert_eq!(domains_count, expected);
+    assert_eq!(http_scanned_count, expected);
+    assert_eq!(dns_count, expected);
+    assert_eq!(tls_count, expected);
+    assert_eq!(ports_count, expected);
 
     drop(conn);
     let _ = fs::remove_file(&db_path);
@@ -993,7 +1000,9 @@ async fn ext_shutdown_rx_stops_dns_reader() {
 
     let _ = std::fs::remove_file(&db_path);
 
-    assert!(result.is_ok(), "cmd_dns with pre-fired shutdown should return Ok");
+    // Not Ok: exit code 0 is what makes monthly.sh mark the stage done (specs/tla/ScanPipeline.tla).
+    let err = result.expect_err("an interrupted stage must not report success");
+    assert!(err.to_string().contains("interrupted"), "{err:#}");
     // total was set (domains existed in DB); enqueued should be 0 because reader broke immediately
     let total = prog.total.load(Ordering::Relaxed);
     let enqueued = prog.enqueued.load(Ordering::Relaxed);
@@ -1164,4 +1173,39 @@ async fn ssh_probe_live_github() {
     // GitHub's SSH endpoint answers the handshake and offers publickey only.
     assert_eq!(pw, Some(false), "expected a definitive negative, got {pw:?}");
     assert!(fp.is_some(), "expected a host-key fingerprint");
+}
+
+#[test]
+fn ensure_schema_is_safe_to_run_from_many_processes_at_once() {
+    // specs/tla/SchemaMigration.bug_corrida: monthly.sh starts several stages on one database.
+    let db = std::env::temp_dir().join(format!("helvetiscan-schema-race-{}.db", std::process::id()));
+    for round in 0..10 {
+        for ext in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{ext}", db.display()));
+        }
+        drop(crate::shared::open_db(&db).unwrap());
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(6));
+        let threads: Vec<_> = (0..6)
+            .map(|_| {
+                let (db, barrier) = (db.clone(), barrier.clone());
+                std::thread::spawn(move || {
+                    let conn = crate::shared::open_db(&db).unwrap();
+                    barrier.wait();
+                    crate::schema::ensure_schema(&conn).map_err(|e| format!("{e:#}"))
+                })
+            })
+            .collect();
+        for t in threads {
+            assert_eq!(t.join().unwrap(), Ok(()), "round {round}");
+        }
+    }
+    let _ = std::fs::remove_file(&db);
+}
+
+#[test]
+fn ports_retry_errors_explains_itself_instead_of_failing_in_sql() {
+    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    crate::schema::ensure_schema(&conn).unwrap();
+    let err = crate::ports_scan::load_ports_targets(&conn, None, Some("timeout"), None).unwrap_err();
+    assert!(err.to_string().contains("--retry-errors"), "{err}");
 }

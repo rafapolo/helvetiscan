@@ -9,13 +9,13 @@ use std::time::Duration;
 use anyhow::{anyhow, Context, Result};
 use hickory_resolver::TokioResolver;
 use tokio::net::TcpStream;
-use tokio::sync::{mpsc, Semaphore};
-use tokio::task::JoinSet;
+use tokio::sync::mpsc;
 
 use crate::shared::{
-    build_default_resolver, classify_io_error, progress_reporter, sanitize_domain,
+    atomic, atomic_write, build_default_resolver, classify_io_error, dispatch, feed, finish_stage,
+    progress_reporter, sanitize_domain, shutdown_on_signal,
     ErrorKind, PortResult, PortsRow, Progress,
-    BANNER_PORTS, DISPATCH_BATCH_SIZE, DISPATCH_BATCH_SLEEP, PORTS, UDP_PORTS,
+    BANNER_PORTS, CAP_HEADROOM, PORTS, RESOLVE_TIMEOUT, UDP_PORTS,
 };
 use crate::dns_scan::resolve_first_ip;
 use crate::PortsArgs;
@@ -30,15 +30,12 @@ pub(crate) fn load_ports_targets(
         let d = sanitize_domain(domain).ok_or_else(|| anyhow!("invalid domain: {domain}"))?;
         return Ok(vec![(d, None)]);
     }
-    if let Some(kind) = retry_errors {
-        let mut stmt = conn.prepare(
-            "SELECT DISTINCT domain FROM ports_info WHERE error_kind = ? ORDER BY domain"
-        )?;
-        let rows: Vec<(String, Option<String>)> = stmt
-            .query_map([kind], |row| row.get(0))?
-            .map(|r| r.map(|d| (d, None)))
-            .collect::<std::result::Result<_, _>>()?;
-        return Ok(rows);
+    if retry_errors.is_some() {
+        // ports_info only holds open ports: there is no error_kind to select on.
+        return Err(anyhow!(
+            "ports does not record an error_kind, so --retry-errors cannot select anything; \
+             re-run `ports` without it to pick up every domain still pending"
+        ));
     }
     if ports_filter.is_some() {
         // Targeted scan: skip domains already processed by a previous --ports run
@@ -84,6 +81,25 @@ pub(crate) fn load_ssh_reprobe_targets(
     Ok(rows)
 }
 
+/// Copy a known SSH auth result to every other OpenSSH row on the same IP. Without this,
+/// `load_ssh_reprobe_targets` keeps finding NULL siblings and each `--reprobe-ssh` run probes the
+/// same host again through its next domain.
+fn share_ssh_signals_by_ip(conn: &rusqlite::Connection) -> Result<usize> {
+    Ok(conn.execute(
+        "UPDATE ports_info
+         SET ssh_password_auth = known.password_auth, ssh_fingerprint = known.fingerprint
+         FROM (SELECT ip, MAX(ssh_password_auth) AS password_auth, MAX(ssh_fingerprint) AS fingerprint
+               FROM ports_info
+               WHERE port = 22 AND ssh_password_auth IS NOT NULL AND ip IS NOT NULL AND ip <> '127.0.0.1'
+               GROUP BY ip) AS known
+         WHERE ports_info.port = 22
+           AND ports_info.ip = known.ip
+           AND ports_info.ssh_password_auth IS NULL
+           AND ports_info.banner LIKE '%OpenSSH%'",
+        [],
+    )?)
+}
+
 pub(crate) fn load_banner_targets(
     conn: &rusqlite::Connection,
 ) -> Result<HashMap<String, Vec<(u16, IpAddr)>>> {
@@ -124,13 +140,15 @@ pub(crate) async fn cmd_ports(
     }
     // SSH re-probe mode scans only port 22; force the port filter so fetch_ports_info skips the
     // rest of the port set and the none-auth probe runs for every selected OpenSSH host.
-    if args.reprobe_ssh && args.ports.is_none() {
+    if args.reprobe_ssh {
         args.ports = Some(vec![22]);
     }
     let conn =
         crate::shared::open_db(&args.db).with_context(|| format!("open db {:?}", args.db))?;
-    crate::schema::migrate_ports_targeted_at(&conn)?;
-    crate::schema::migrate_ports_ssh_signals(&conn)?;
+    atomic_write(&conn, || {
+        crate::schema::migrate_ports_targeted_at(&conn)?;
+        crate::schema::migrate_ports_ssh_signals(&conn)
+    })?;
 
     if args.grab_banners {
         let targets = load_banner_targets(&conn)?;
@@ -139,6 +157,7 @@ pub(crate) async fn cmd_ports(
     }
 
     let pending = if args.reprobe_ssh {
+        share_ssh_signals_by_ip(&conn)?;
         load_ssh_reprobe_targets(&conn)?
     } else {
         load_ports_targets(&conn, args.domain.as_deref(), args.retry_errors.as_deref(), args.ports.as_deref())?
@@ -170,39 +189,18 @@ pub(crate) async fn cmd_ports(
         let db_path = args.db.clone();
         let batch_size = 500_usize;
         let progress = progress.clone();
-        let update_scanned_at = args.ports.is_none();
-        move || writer_loop_ports(db_path, result_rx, progress, done_tx, batch_size, update_scanned_at)
+        let marker = if args.reprobe_ssh {
+            ScanMarker::None
+        } else if args.ports.is_some() {
+            ScanMarker::Targeted
+        } else {
+            ScanMarker::Full
+        };
+        move || writer_loop_ports(db_path, result_rx, progress, done_tx, batch_size, marker)
     });
 
-    let mut shutdown_rx = match ext_shutdown_rx {
-        Some(rx) => rx,
-        None => {
-            let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-            tokio::spawn(async move {
-                crate::shared::wait_for_shutdown_signal().await;
-                let _ = shutdown_tx.send(true);
-            });
-            shutdown_rx
-        }
-    };
-
-    let dispatcher_cancel_rx = shutdown_rx.clone();
-    let reader_handle = tokio::spawn({
-        let progress = progress.clone();
-        async move {
-            for domain in pending {
-                tokio::select! {
-                    biased;
-                    _ = shutdown_rx.changed() => break,
-                    result = work_tx.send(domain) => {
-                        if result.is_err() { break; }
-                        progress.enqueued.fetch_add(1, Ordering::Relaxed);
-                    }
-                }
-            }
-            Ok::<(), anyhow::Error>(())
-        }
-    });
+    let shutdown_rx = ext_shutdown_rx.unwrap_or_else(shutdown_on_signal);
+    let reader_handle = tokio::spawn(feed(pending, work_tx, progress.clone(), shutdown_rx.clone()));
 
     let progress_handle = if args.quiet || !own_progress {
         drop(done_rx);
@@ -215,109 +213,29 @@ pub(crate) async fn cmd_ports(
         )))
     };
 
-    let dispatcher_handle = tokio::spawn(dispatcher_loop_ports(
+    // No error column in ports_info to record a timeout in, so a capped domain stays pending.
+    let item_cap =
+        RESOLVE_TIMEOUT + args.connect_timeout + BANNER_DEADLINE * 2 + crate::ssh_probe::PROBE_TIMEOUT + CAP_HEADROOM;
+    let (concurrency, reprobe_ssh, db) = (args.concurrency, args.reprobe_ssh, args.db.clone());
+    let args = Arc::new(args);
+    let dispatcher_handle = tokio::spawn(dispatch(
         work_rx,
         result_tx,
-        Semaphore::new(args.concurrency),
-        resolver,
-        args.clone(),
-        dispatcher_cancel_rx,
+        concurrency,
+        item_cap,
+        shutdown_rx,
+        move |(domain, stored_ip): (String, Option<String>)| {
+            let (resolver, args) = (resolver.clone(), args.clone());
+            async move { fetch_ports_info(&resolver, domain, stored_ip, &args).await }
+        },
+        |_| None,
     ));
-
-    reader_handle
-        .await
-        .context("ports reader task panicked")?
-        .context("ports reader failed")?;
-    dispatcher_handle
-        .await
-        .context("ports dispatcher task panicked")?
-        .context("ports dispatcher failed")?;
-    writer_handle
-        .await
-        .context("ports writer task panicked")?
-        .context("ports writer failed")?;
-
-    if let Some(h) = progress_handle {
-        h.abort();
-        let _ = h.await;
+    let finished =
+        finish_stage("ports", reader_handle, dispatcher_handle, writer_handle, progress_handle).await;
+    if reprobe_ssh {
+        share_ssh_signals_by_ip(&crate::shared::open_db(&db)?)?;
     }
-
-    Ok(())
-}
-
-async fn dispatcher_loop_ports(
-    mut work_rx: mpsc::Receiver<(String, Option<String>)>,
-    result_tx: mpsc::Sender<PortsRow>,
-    sem: Semaphore,
-    resolver: TokioResolver,
-    args: PortsArgs,
-    mut cancel_rx: tokio::sync::watch::Receiver<bool>,
-) -> Result<()> {
-    let sem = Arc::new(sem);
-    let resolver = Arc::new(resolver);
-    let mut joinset = JoinSet::<()>::new();
-    let mut batch = Vec::with_capacity(DISPATCH_BATCH_SIZE);
-    let mut cancelled = false;
-
-    loop {
-        let item = tokio::select! {
-            biased;
-            _ = cancel_rx.changed() => { cancelled = true; break; }
-            maybe = work_rx.recv() => match maybe { Some(d) => d, None => break },
-        };
-        if result_tx.is_closed() { break; }
-        batch.push(item);
-        if batch.len() < DISPATCH_BATCH_SIZE {
-            continue;
-        }
-
-        for (domain, stored_ip) in batch.drain(..) {
-            let permit = sem.clone().acquire_owned().await.context("semaphore closed")?;
-            let tx = result_tx.clone();
-            let resolver = resolver.clone();
-            let args_task = args.clone();
-
-            joinset.spawn(async move {
-                let _permit = permit;
-                let row = fetch_ports_info(&resolver, domain, stored_ip, &args_task).await;
-                let _ = tx.send(row).await;
-            });
-
-            while joinset.len() >= args.concurrency {
-                if joinset.join_next().await.is_none() {
-                    break;
-                }
-            }
-        }
-
-        tokio::time::sleep(DISPATCH_BATCH_SLEEP).await;
-    }
-
-    if !cancelled {
-        for (domain, stored_ip) in batch.drain(..) {
-            let permit = sem.clone().acquire_owned().await.context("semaphore closed")?;
-            let tx = result_tx.clone();
-            let resolver = resolver.clone();
-            let args_task = args.clone();
-
-            joinset.spawn(async move {
-                let _permit = permit;
-                let row = fetch_ports_info(&resolver, domain, stored_ip, &args_task).await;
-                let _ = tx.send(row).await;
-            });
-
-            while joinset.len() >= args.concurrency {
-                if joinset.join_next().await.is_none() {
-                    break;
-                }
-            }
-        }
-
-        while joinset.join_next().await.is_some() {}
-    }
-
-    drop(result_tx);
-    Ok(())
+    finished
 }
 
 fn is_public_ip(ip: IpAddr) -> bool {
@@ -362,7 +280,7 @@ async fn fetch_ports_info(resolver: &TokioResolver, domain: String, stored_ip: O
 
     let (probe_results, snmp_banner) = tokio::join!(
         futures_util::future::join_all(tcp_ports.iter().map(|&(port, _)| port_open(ip, port, timeout))),
-        async { if scan_snmp { grab_snmp_banner(ip, 161).await } else { None } },
+        async { if scan_snmp { grab_banner_for_port(ip, 161).await } else { None } },
     );
 
     let mut results: Vec<PortResult> = tcp_ports.iter().zip(probe_results)
@@ -418,7 +336,15 @@ async fn fetch_ports_info(resolver: &TokioResolver, domain: String, stored_ip: O
     PortsRow { domain, ip: Some(ip.to_string()), results }
 }
 
+/// Cap on grabbing one banner. The grabbers bound each read, not the conversation, so a host that
+/// trickles continuation or blank lines could otherwise keep one going forever.
+const BANNER_DEADLINE: Duration = Duration::from_secs(15);
+
 async fn grab_banner_for_port(ip: IpAddr, port: u16) -> Option<String> {
+    tokio::time::timeout(BANNER_DEADLINE, grab_banner_unbounded(ip, port)).await.ok().flatten()
+}
+
+async fn grab_banner_unbounded(ip: IpAddr, port: u16) -> Option<String> {
     match port {
         21       => grab_banner(ip, port).await,
         22       => grab_banner(ip, port).await,
@@ -552,66 +478,6 @@ async fn fetch_banners_only(domain: String, targets: Vec<(u16, IpAddr)>) -> Port
     PortsRow { domain, ip, results }
 }
 
-async fn dispatcher_loop_banners(
-    mut work_rx: mpsc::Receiver<String>,
-    result_tx: mpsc::Sender<PortsRow>,
-    sem: Semaphore,
-    targets: Arc<HashMap<String, Vec<(u16, IpAddr)>>>,
-    concurrency: usize,
-    mut cancel_rx: tokio::sync::watch::Receiver<bool>,
-) -> Result<()> {
-    let sem = Arc::new(sem);
-    let mut joinset = JoinSet::<()>::new();
-    let mut batch = Vec::with_capacity(DISPATCH_BATCH_SIZE);
-    let mut cancelled = false;
-
-    loop {
-        let domain = tokio::select! {
-            biased;
-            _ = cancel_rx.changed() => { cancelled = true; break; }
-            maybe = work_rx.recv() => match maybe { Some(d) => d, None => break },
-        };
-        if result_tx.is_closed() { break; }
-        batch.push(domain);
-        if batch.len() < DISPATCH_BATCH_SIZE { continue; }
-
-        for domain in batch.drain(..) {
-            let Some(domain_targets) = targets.get(&domain).cloned() else { continue; };
-            let permit = sem.clone().acquire_owned().await.context("semaphore closed")?;
-            let tx = result_tx.clone();
-            joinset.spawn(async move {
-                let _permit = permit;
-                let row = fetch_banners_only(domain, domain_targets).await;
-                let _ = tx.send(row).await;
-            });
-            while joinset.len() >= concurrency {
-                if joinset.join_next().await.is_none() { break; }
-            }
-        }
-        tokio::time::sleep(DISPATCH_BATCH_SLEEP).await;
-    }
-
-    if !cancelled {
-        for domain in batch.drain(..) {
-            let Some(domain_targets) = targets.get(&domain).cloned() else { continue; };
-            let permit = sem.clone().acquire_owned().await.context("semaphore closed")?;
-            let tx = result_tx.clone();
-            joinset.spawn(async move {
-                let _permit = permit;
-                let row = fetch_banners_only(domain, domain_targets).await;
-                let _ = tx.send(row).await;
-            });
-            while joinset.len() >= concurrency {
-                if joinset.join_next().await.is_none() { break; }
-            }
-        }
-        while joinset.join_next().await.is_some() {}
-    }
-
-    drop(result_tx);
-    Ok(())
-}
-
 async fn cmd_grab_banners(
     args: PortsArgs,
     targets: HashMap<String, Vec<(u16, IpAddr)>>,
@@ -624,7 +490,6 @@ async fn cmd_grab_banners(
         return Ok(());
     }
 
-    let targets = Arc::new(targets);
     let (progress, own_progress) = match ext_progress {
         Some(p) => { p.total.store(pending.len() as u64, Ordering::Relaxed); (p, false) }
         None => (Arc::new(Progress::new(pending.len() as u64, "banners", "no banner")), true),
@@ -637,38 +502,11 @@ async fn cmd_grab_banners(
     let writer_handle = tokio::task::spawn_blocking({
         let db_path = args.db.clone();
         let progress = progress.clone();
-        move || writer_loop_ports(db_path, result_rx, progress, done_tx, 500, true)
+        move || writer_loop_ports(db_path, result_rx, progress, done_tx, 500, ScanMarker::None)
     });
 
-    let mut shutdown_rx = match ext_shutdown_rx {
-        Some(rx) => rx,
-        None => {
-            let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-            tokio::spawn(async move {
-                crate::shared::wait_for_shutdown_signal().await;
-                let _ = shutdown_tx.send(true);
-            });
-            shutdown_rx
-        }
-    };
-
-    let dispatcher_cancel_rx = shutdown_rx.clone();
-    let reader_handle = tokio::spawn({
-        let progress = progress.clone();
-        async move {
-            for domain in pending {
-                tokio::select! {
-                    biased;
-                    _ = shutdown_rx.changed() => break,
-                    result = work_tx.send(domain) => {
-                        if result.is_err() { break; }
-                        progress.enqueued.fetch_add(1, Ordering::Relaxed);
-                    }
-                }
-            }
-            Ok::<(), anyhow::Error>(())
-        }
-    });
+    let shutdown_rx = ext_shutdown_rx.unwrap_or_else(shutdown_on_signal);
+    let reader_handle = tokio::spawn(feed(pending, work_tx, progress.clone(), shutdown_rx.clone()));
 
     let progress_handle = if args.quiet || !own_progress {
         drop(done_rx);
@@ -677,20 +515,19 @@ async fn cmd_grab_banners(
         Some(tokio::spawn(progress_reporter(progress.clone(), Duration::from_secs(1), done_rx)))
     };
 
-    let dispatcher_handle = tokio::spawn(dispatcher_loop_banners(
-        work_rx, result_tx,
-        Semaphore::new(args.concurrency),
-        targets,
+    let dispatcher_handle = tokio::spawn(dispatch(
+        work_rx,
+        result_tx,
         args.concurrency,
-        dispatcher_cancel_rx,
+        BANNER_DEADLINE * 2,
+        shutdown_rx,
+        move |domain: String| {
+            let domain_targets = targets.get(&domain).cloned().unwrap_or_default();
+            fetch_banners_only(domain, domain_targets)
+        },
+        |_| None,
     ));
-
-    reader_handle.await.context("banner reader panicked")?.context("banner reader failed")?;
-    dispatcher_handle.await.context("banner dispatcher panicked")?.context("banner dispatcher failed")?;
-    writer_handle.await.context("banner writer panicked")?.context("banner writer failed")?;
-
-    if let Some(h) = progress_handle { h.abort(); let _ = h.await; }
-    Ok(())
+    finish_stage("banners", reader_handle, dispatcher_handle, writer_handle, progress_handle).await
 }
 
 async fn port_open(ip: IpAddr, port: u16, timeout: Duration) -> std::result::Result<bool, ErrorKind> {
@@ -1122,13 +959,25 @@ fn extract_json_str(body: &str, key: &str) -> Option<String> {
     if val.is_empty() { None } else { Some(val.to_string()) }
 }
 
+/// Which "already done" column a ports run may set. Each one takes the domain off that mode's
+/// pending list, so a run that did not do that mode's work must not set it.
+#[derive(Debug, Clone, Copy)]
+enum ScanMarker {
+    /// Whole port set scanned: `domains.ports_scanned_at`.
+    Full,
+    /// `--ports` subset scanned: `domains.ports_targeted_at`.
+    Targeted,
+    /// Banner/SSH re-grab on ports already known to be open.
+    None,
+}
+
 fn writer_loop_ports(
     db_path: PathBuf,
     mut result_rx: mpsc::Receiver<PortsRow>,
     progress: Arc<Progress>,
     done_tx: tokio::sync::oneshot::Sender<()>,
     batch_size: usize,
-    update_scanned_at: bool,
+    marker: ScanMarker,
 ) -> Result<()> {
     let conn = crate::shared::open_db(&db_path)
         .with_context(|| format!("ports writer: open db {:?}", db_path))?;
@@ -1144,14 +993,14 @@ fn writer_loop_ports(
         batch.push(row);
         progress.completed.fetch_add(1, Ordering::Relaxed);
         if batch.len() >= batch_size {
-            if let Err(e) = flush_ports_batch(&conn, &mut batch, update_scanned_at) {
+            if let Err(e) = flush_ports_batch(&conn, &mut batch, marker) {
                 crate::shared::append_error_log(&db_path, &format!("ports flush_batch: {e:#}"));
                 return Err(e);
             }
         }
     }
     if !batch.is_empty() {
-        if let Err(e) = flush_ports_batch(&conn, &mut batch, update_scanned_at) {
+        if let Err(e) = flush_ports_batch(&conn, &mut batch, marker) {
             crate::shared::append_error_log(&db_path, &format!("ports flush_batch (final): {e:#}"));
             return Err(e);
         }
@@ -1160,9 +1009,8 @@ fn writer_loop_ports(
     Ok(())
 }
 
-fn flush_ports_batch(conn: &rusqlite::Connection, batch: &mut Vec<PortsRow>, update_scanned_at: bool) -> Result<()> {
-    conn.execute_batch("BEGIN")?;
-    {
+fn flush_ports_batch(conn: &rusqlite::Connection, batch: &mut Vec<PortsRow>, marker: ScanMarker) -> Result<()> {
+    atomic(conn, || {
         let mut port_stmt = conn.prepare(
             "INSERT INTO ports_info (domain, port, service, banner, ip, scanned_at, ssh_password_auth, ssh_fingerprint)
              VALUES (?1, ?2, ?3, ?4, ?5, datetime('now'), ?6, ?7)
@@ -1191,14 +1039,63 @@ fn flush_ports_batch(conn: &rusqlite::Connection, batch: &mut Vec<PortsRow>, upd
                     result.ssh_fingerprint.as_deref(),
                 ])?;
             }
-            if update_scanned_at {
-                scanned_stmt.execute(rusqlite::params![row.domain.as_str()])?;
-            } else {
-                targeted_stmt.execute(rusqlite::params![row.domain.as_str()])?;
+            match marker {
+                ScanMarker::Full => { scanned_stmt.execute([row.domain.as_str()])?; }
+                ScanMarker::Targeted => { targeted_stmt.execute([row.domain.as_str()])?; }
+                ScanMarker::None => {}
             }
         }
-    }
-    conn.execute_batch("COMMIT")?;
+        Ok(())
+    })?;
     batch.clear();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn db() -> rusqlite::Connection {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        crate::schema::ensure_schema(&conn).unwrap();
+        conn
+    }
+
+    #[test]
+    fn ssh_reprobe_converges_after_one_result_per_ip() {
+        let conn = db();
+        conn.execute_batch(
+            "INSERT INTO ports_info (domain, port, banner, ip, ssh_password_auth, ssh_fingerprint) VALUES
+                ('a.ch', 22, 'SSH-2.0-OpenSSH_9.9', '192.0.2.1', 0, 'ssh-ed25519'),
+                ('b.ch', 22, 'SSH-2.0-OpenSSH_9.9', '192.0.2.1', NULL, NULL),
+                ('c.ch', 22, 'SSH-2.0-OpenSSH_9.9', '192.0.2.2', NULL, NULL);",
+        )
+        .unwrap();
+        assert_eq!(share_ssh_signals_by_ip(&conn).unwrap(), 1);
+        let left: Vec<String> = load_ssh_reprobe_targets(&conn).unwrap().into_iter().map(|t| t.0).collect();
+        assert_eq!(left, ["c.ch"], "192.0.2.1 already answered and must not be probed again");
+        let b: Option<bool> = conn
+            .query_row("SELECT ssh_password_auth FROM ports_info WHERE domain='b.ch'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(b, Some(false));
+    }
+
+    #[test]
+    fn only_the_mode_that_did_the_work_marks_the_domain_done() {
+        let conn = db();
+        conn.execute("INSERT INTO domains (domain) VALUES ('a.ch')", []).unwrap();
+        let flush = |marker| {
+            let row = PortsRow { domain: "a.ch".into(), ip: None, results: vec![] };
+            flush_ports_batch(&conn, &mut vec![row], marker).unwrap();
+            conn.query_row(
+                "SELECT ports_scanned_at IS NOT NULL, ports_targeted_at IS NOT NULL FROM domains",
+                [],
+                |r| Ok((r.get::<_, bool>(0)?, r.get::<_, bool>(1)?)),
+            )
+            .unwrap()
+        };
+        assert_eq!(flush(ScanMarker::None), (false, false)); // --grab-banners, --reprobe-ssh
+        assert_eq!(flush(ScanMarker::Targeted), (false, true));
+        assert_eq!(flush(ScanMarker::Full), (true, true));
+    }
 }

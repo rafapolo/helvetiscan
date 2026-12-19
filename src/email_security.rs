@@ -20,7 +20,7 @@ pub(crate) struct DmarcAnalysis {
     pub pct: Option<i32>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct EmailSecurityRow {
     pub domain: String,
     pub spf_present: bool,
@@ -234,8 +234,7 @@ pub(crate) fn flush_email_security_batch(
     if batch.is_empty() {
         return Ok(());
     }
-    conn.execute_batch("BEGIN")?;
-    {
+    crate::shared::atomic(conn, || {
         let mut stmt = conn.prepare(
             "INSERT INTO email_security (
                 domain, spf_present, spf_policy, spf_too_permissive, spf_dns_lookups,
@@ -277,8 +276,8 @@ pub(crate) fn flush_email_security_batch(
                 row.dkim_found,
             ])?;
         }
-    }
-    conn.execute_batch("COMMIT")?;
+        Ok(())
+    })?;
     batch.clear();
     Ok(())
 }

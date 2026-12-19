@@ -11,18 +11,18 @@ use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, RootCertStore};
 use sha2::{Digest, Sha256};
 use tokio::net::TcpStream;
-use tokio::sync::{mpsc, Semaphore};
-use tokio::task::JoinSet;
+use tokio::sync::mpsc;
 use tokio_rustls::TlsConnector;
 use webpki_roots::TLS_SERVER_ROOTS;
 use x509_parser::prelude::{FromDer, GeneralName, X509Certificate};
 use chrono::NaiveDate;
 
 use crate::shared::{
-    build_default_resolver, classify_io_error, non_empty, progress_reporter,
+    build_default_resolver, classify_io_error, dispatch, feed, finish_stage, non_empty,
+    progress_reporter, shutdown_on_signal,
     sql_bool_opt, sql_int_opt, sql_string, sql_string_list, sql_string_opt,
     ErrorKind, Progress, TlsRow, ScanStatus,
-    DISPATCH_BATCH_SIZE, DISPATCH_BATCH_SLEEP,
+    RESOLVE_TIMEOUT,
 };
 use crate::dns_scan::resolve_first_ip;
 use crate::TlsArgs;
@@ -78,35 +78,8 @@ pub(crate) async fn cmd_tls(
         move || writer_loop_tls(db_path, result_rx, progress, done_tx, batch_size)
     });
 
-    let mut shutdown_rx = match ext_shutdown_rx {
-        Some(rx) => rx,
-        None => {
-            let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-            tokio::spawn(async move {
-                crate::shared::wait_for_shutdown_signal().await;
-                let _ = shutdown_tx.send(true);
-            });
-            shutdown_rx
-        }
-    };
-
-    let dispatcher_cancel_rx = shutdown_rx.clone();
-    let reader_handle = tokio::spawn({
-        let progress = progress.clone();
-        async move {
-            for domain in pending {
-                tokio::select! {
-                    biased;
-                    _ = shutdown_rx.changed() => break,
-                    result = work_tx.send(domain) => {
-                        if result.is_err() { break; }
-                        progress.enqueued.fetch_add(1, Ordering::Relaxed);
-                    }
-                }
-            }
-            Ok::<(), anyhow::Error>(())
-        }
-    });
+    let shutdown_rx = ext_shutdown_rx.unwrap_or_else(shutdown_on_signal);
+    let reader_handle = tokio::spawn(feed(pending, work_tx, progress.clone(), shutdown_rx.clone()));
 
     let progress_handle = if args.quiet || !own_progress {
         drop(done_rx);
@@ -119,121 +92,29 @@ pub(crate) async fn cmd_tls(
         )))
     };
 
-    let dispatcher_handle = tokio::spawn(dispatcher_loop_tls(
+    let item_cap = RESOLVE_TIMEOUT + args.connect_timeout + args.handshake_timeout + Duration::from_secs(10);
+    let concurrency = args.concurrency;
+    let args = Arc::new(args);
+    let dispatcher_handle = tokio::spawn(dispatch(
         work_rx,
         result_tx,
-        Semaphore::new(args.concurrency),
-        tls_connector,
-        resolver,
-        args.clone(),
-        dispatcher_cancel_rx,
+        concurrency,
+        item_cap,
+        shutdown_rx,
+        move |domain: String| {
+            let (connector, resolver, args) = (tls_connector.clone(), resolver.clone(), args.clone());
+            async move { fetch_tls_info(&connector, &resolver, domain, &args).await }
+        },
+        |domain| Some(error_row(domain, Some(ErrorKind::Timeout))),
     ));
-
-    reader_handle
-        .await
-        .context("tls reader task panicked")?
-        .context("tls reader failed")?;
-    dispatcher_handle
-        .await
-        .context("tls dispatcher task panicked")?
-        .context("tls dispatcher failed")?;
-    writer_handle
-        .await
-        .context("tls writer task panicked")?
-        .context("tls writer failed")?;
-
-    if let Some(h) = progress_handle {
-        h.abort();
-        let _ = h.await;
-    }
-
-    Ok(())
+    finish_stage("tls", reader_handle, dispatcher_handle, writer_handle, progress_handle).await
 }
 
-async fn dispatcher_loop_tls(
-    mut work_rx: mpsc::Receiver<String>,
-    result_tx: mpsc::Sender<TlsRow>,
-    sem: Semaphore,
-    connector: TlsConnector,
-    resolver: TokioResolver,
-    args: TlsArgs,
-    mut cancel_rx: tokio::sync::watch::Receiver<bool>,
-) -> Result<()> {
-    let sem = Arc::new(sem);
-    let connector = Arc::new(connector);
-    let resolver = Arc::new(resolver);
-    let mut joinset = JoinSet::<()>::new();
-    let mut batch = Vec::with_capacity(DISPATCH_BATCH_SIZE);
-    let mut cancelled = false;
-
-    loop {
-        let domain = tokio::select! {
-            biased;
-            _ = cancel_rx.changed() => { cancelled = true; break; }
-            maybe = work_rx.recv() => match maybe { Some(d) => d, None => break },
-        };
-        if result_tx.is_closed() { break; }
-        batch.push(domain);
-        if batch.len() < DISPATCH_BATCH_SIZE {
-            continue;
-        }
-
-        for domain in batch.drain(..) {
-            let permit = sem.clone().acquire_owned().await.context("semaphore closed")?;
-            let connector = connector.clone();
-            let resolver = resolver.clone();
-            let tx = result_tx.clone();
-            let args_task = args.clone();
-
-            joinset.spawn(async move {
-                let _permit = permit;
-                let row = fetch_tls_info(&connector, &resolver, domain, &args_task).await;
-                let _ = tx.send(row).await;
-            });
-
-            while joinset.len() >= args.concurrency {
-                if joinset.join_next().await.is_none() {
-                    break;
-                }
-            }
-        }
-
-        tokio::time::sleep(DISPATCH_BATCH_SLEEP).await;
-    }
-
-    if !cancelled {
-        for domain in batch.drain(..) {
-            let permit = sem.clone().acquire_owned().await.context("semaphore closed")?;
-            let connector = connector.clone();
-            let resolver = resolver.clone();
-            let tx = result_tx.clone();
-            let args_task = args.clone();
-
-            joinset.spawn(async move {
-                let _permit = permit;
-                let row = fetch_tls_info(&connector, &resolver, domain, &args_task).await;
-                let _ = tx.send(row).await;
-            });
-
-            while joinset.len() >= args.concurrency {
-                if joinset.join_next().await.is_none() {
-                    break;
-                }
-            }
-        }
-
-        while joinset.join_next().await.is_some() {}
-    }
-
-    drop(result_tx);
-    Ok(())
-}
-
-async fn fetch_tls_info(connector: &TlsConnector, resolver: &TokioResolver, domain: String, args: &TlsArgs) -> TlsRow {
-    let mut row = TlsRow {
-        domain: domain.clone(),
+fn error_row(domain: String, error_kind: Option<ErrorKind>) -> TlsRow {
+    TlsRow {
+        domain,
         status: ScanStatus::Error,
-        error_kind: None,
+        error_kind,
         cert_issuer: None,
         cert_subject: None,
         valid_from: None,
@@ -250,7 +131,11 @@ async fn fetch_tls_info(connector: &TlsConnector, resolver: &TokioResolver, doma
         cert_fingerprint: None,
         ct_logged: None,
         ocsp_must_staple: None,
-    };
+    }
+}
+
+async fn fetch_tls_info(connector: &TlsConnector, resolver: &TokioResolver, domain: String, args: &TlsArgs) -> TlsRow {
+    let mut row = error_row(domain.clone(), None);
 
     let Ok(server_name) = ServerName::try_from(domain.clone()) else {
         row.error_kind = Some(ErrorKind::ParseFailed);

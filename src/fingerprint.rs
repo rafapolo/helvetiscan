@@ -276,17 +276,16 @@ pub(crate) fn flush_detections_batch(
     if batch.is_empty() {
         return Ok(());
     }
-    let tx = conn.unchecked_transaction()?;
-    {
-        let mut del = tx.prepare_cached("DELETE FROM software_detections WHERE domain = ?1")?;
+    crate::shared::atomic(conn, || {
+        let mut del = conn.prepare_cached("DELETE FROM software_detections WHERE domain = ?1")?;
         for (domain, _) in batch.iter() {
             del.execute([domain])?;
         }
-    }
-    for (domain, dets) in batch.iter() {
-        store_detections(&tx, domain, dets)?;
-    }
-    tx.commit()?;
+        for (domain, dets) in batch.iter() {
+            store_detections(conn, domain, dets)?;
+        }
+        Ok(())
+    })?;
     batch.clear();
     Ok(())
 }
@@ -353,17 +352,17 @@ pub(crate) async fn cmd_detect(db: PathBuf, concurrency: usize, limit: Option<us
     let (tx, mut rx) = tokio::sync::mpsc::channel::<(String, Vec<Detection>)>(1024);
 
     let conn2 = crate::shared::open_db(&db)?;
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
-    let writer = tokio::task::spawn_blocking(move || {
+    let writer = tokio::task::spawn_blocking(move || -> Result<()> {
         while let Some((domain, dets)) = rx.blocking_recv() {
-            if let Err(e) = store_detections(&conn2, &domain, &dets) {
-                eprintln!("detect: store error for {domain}: {e}");
-            }
+            store_detections(&conn2, &domain, &dets).with_context(|| format!("storing detections for {domain}"))?;
         }
-        let _ = done_tx.send(());
+        Ok(())
     });
 
     for domain in domains {
+        if tx.is_closed() {
+            break; // the writer failed; its error is returned below
+        }
         let permit = semaphore.acquire_owned().await;
         let sem = semaphore.clone();
         let tx = tx.clone();
@@ -381,8 +380,7 @@ pub(crate) async fn cmd_detect(db: PathBuf, concurrency: usize, limit: Option<us
         });
     }
     drop(tx);
-    let _ = done_rx.await;
-    let _ = writer.await;
+    writer.await.context("detect writer panicked")??;
 
     let n: i64 = conn.query_row("SELECT COUNT(*) FROM software_detections", [], |r| r.get(0))?;
     eprintln!("detect: done — {n} detections stored");

@@ -111,17 +111,20 @@ pub(crate) fn export_tables(
     output_dir: &Path,
     extra_col: Option<(&str, &str)>,
 ) -> Result<Vec<TableExport>> {
-    tables
-        .iter()
-        .map(|table| {
-            let (row_count, columns) = export_table(conn, table, output_dir, extra_col)?;
-            Ok(TableExport {
-                table: table.clone(),
-                row_count,
-                columns,
+    // One read transaction: every page of every table sees the same database state.
+    crate::shared::atomic(conn, || {
+        tables
+            .iter()
+            .map(|table| {
+                let (row_count, columns) = export_table(conn, table, output_dir, extra_col)?;
+                Ok(TableExport {
+                    table: table.clone(),
+                    row_count,
+                    columns,
+                })
             })
-        })
-        .collect()
+            .collect()
+    })
 }
 
 // ---- per-table export ----
@@ -211,8 +214,9 @@ fn export_table(
                     .map(|i| row.get::<_, rusqlite::types::Value>(i))
                     .collect()
             })?
-            .filter_map(|r| r.ok())
-            .collect();
+            // A dropped row would also read as a short page and end the table early.
+            .collect::<rusqlite::Result<_>>()
+            .with_context(|| format!("reading {table}"))?;
 
         if rows.is_empty() {
             break;

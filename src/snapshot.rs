@@ -268,16 +268,7 @@ fn run_snapshot(
     fs::write(&manifest_path, serde_json::to_string_pretty(&manifest)?)
         .with_context(|| format!("writing {:?}", manifest_path))?;
 
-    // Atomic swap: remove any pre-existing final dir (stale files from a previous run that no
-    // longer produces them, task 27 step 3), then rename the completed temp dir onto the final
-    // path. Rename is atomic within a filesystem, so a concurrent reader sees either the
-    // previous complete snapshot or the new one — never a mix.
-    if final_dir.exists() {
-        fs::remove_dir_all(&final_dir)
-            .with_context(|| format!("removing stale snapshot dir {:?}", final_dir))?;
-    }
-    fs::rename(&temp_dir, &final_dir)
-        .with_context(|| format!("renaming {:?} -> {:?}", temp_dir, final_dir))?;
+    install_snapshot_dir(&temp_dir, &final_dir)?;
 
     let tables_json = serde_json::to_string(&tables)?;
     let row_counts_json = serde_json::to_string(
@@ -343,6 +334,45 @@ fn run_snapshot(
 
     eprintln!("snapshot {month}: done");
     Ok(())
+}
+
+/// Put the finished `temp_dir` in place of `final_dir`. A previous snapshot is moved aside and only
+/// deleted once the new one is installed, so a crash at any step leaves a complete copy on disk
+/// (specs/tla/SnapshotSwap.tla); the next run puts a stranded one back.
+fn install_snapshot_dir(temp_dir: &std::path::Path, final_dir: &std::path::Path) -> Result<()> {
+    let aside = superseded_dir(final_dir);
+    restore_superseded_dir(final_dir)?;
+    if final_dir.exists() {
+        fs::rename(final_dir, &aside)
+            .with_context(|| format!("moving previous snapshot {:?} aside", final_dir))?;
+    }
+    if let Err(e) = fs::rename(temp_dir, final_dir) {
+        let _ = restore_superseded_dir(final_dir);
+        return Err(e).with_context(|| format!("renaming {:?} -> {:?}", temp_dir, final_dir));
+    }
+    if aside.exists() {
+        fs::remove_dir_all(&aside).with_context(|| format!("removing superseded {:?}", aside))?;
+    }
+    Ok(())
+}
+
+/// Dot-prefixed like the temp dirs, so `month=*` readers never pick it up.
+fn superseded_dir(final_dir: &std::path::Path) -> std::path::PathBuf {
+    let name = final_dir.file_name().unwrap_or_default().to_string_lossy();
+    final_dir.with_file_name(format!(".old-{name}"))
+}
+
+/// Recover from a crash mid-swap: put the old snapshot back if nothing replaced it, else drop it.
+fn restore_superseded_dir(final_dir: &std::path::Path) -> Result<()> {
+    let aside = superseded_dir(final_dir);
+    if !aside.exists() {
+        return Ok(());
+    }
+    if final_dir.exists() {
+        fs::remove_dir_all(&aside).with_context(|| format!("removing superseded {:?}", aside))
+    } else {
+        fs::rename(&aside, final_dir).with_context(|| format!("restoring {:?}", final_dir))
+    }
 }
 
 fn record_running(
@@ -884,5 +914,28 @@ mod tests {
 
     fn cleanup(dir: &std::path::Path) {
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn install_snapshot_dir_recovers_a_copy_stranded_by_a_crash() {
+        let root = std::env::temp_dir().join(format!("helvetiscan-swap-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let (tmp, fin) = (root.join(".tmp-x"), root.join("month=2026-01"));
+        let put = |dir: &std::path::Path, v: &str| {
+            fs::create_dir_all(dir).unwrap();
+            fs::write(dir.join("v"), v).unwrap();
+        };
+        put(&fin, "old");
+        put(&tmp, "new");
+        install_snapshot_dir(&tmp, &fin).unwrap();
+        assert_eq!(fs::read_to_string(fin.join("v")).unwrap(), "new");
+        assert!(!superseded_dir(&fin).exists());
+
+        // Crash between the two renames: only the set-aside copy exists.
+        fs::rename(&fin, superseded_dir(&fin)).unwrap();
+        // The next attempt fails to install (no temp dir): the old snapshot must come back.
+        assert!(install_snapshot_dir(&tmp, &fin).is_err());
+        assert_eq!(fs::read_to_string(fin.join("v")).unwrap(), "new");
+        let _ = fs::remove_dir_all(&root);
     }
 }

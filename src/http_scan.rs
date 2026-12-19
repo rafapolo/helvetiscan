@@ -9,14 +9,13 @@ use futures_util::StreamExt;
 use reqwest::header::{HeaderMap, HeaderValue, RANGE};
 use reqwest::Client;
 use tokio::net::TcpStream;
-use tokio::sync::{mpsc, Semaphore};
-use tokio::task::JoinSet;
+use tokio::sync::mpsc;
 
 use crate::shared::{
-    build_default_resolver, progress_reporter,
+    atomic, build_default_resolver, dispatch, feed, finish_stage, progress_reporter, shutdown_on_signal,
     sanitize_domain, sql_int_opt, sql_string, sql_string_list, sql_string_opt,
     ErrorKind, HttpHeadersRow, Progress, ReqwestHickoryResolver, Row, ScanStatus,
-    DISPATCH_BATCH_SIZE, DISPATCH_BATCH_SLEEP,
+    CAP_HEADROOM, RESOLVE_TIMEOUT,
 };
 use crate::ScanArgs;
 
@@ -96,35 +95,8 @@ pub(crate) async fn cmd_scan(
         move || writer_loop_db(db_path, result_rx, progress, done_tx, country_mmdb)
     });
 
-    let mut shutdown_rx = match ext_shutdown_rx {
-        Some(rx) => rx,
-        None => {
-            let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-            tokio::spawn(async move {
-                crate::shared::wait_for_shutdown_signal().await;
-                let _ = shutdown_tx.send(true);
-            });
-            shutdown_rx
-        }
-    };
-
-    let dispatcher_cancel_rx = shutdown_rx.clone();
-    let reader_handle = tokio::spawn({
-        let progress = progress.clone();
-        async move {
-            for domain in pending {
-                tokio::select! {
-                    biased;
-                    _ = shutdown_rx.changed() => break,
-                    result = work_tx.send(domain) => {
-                        if result.is_err() { break; }
-                        progress.enqueued.fetch_add(1, Ordering::Relaxed);
-                    }
-                }
-            }
-            Ok::<(), anyhow::Error>(())
-        }
-    });
+    let shutdown_rx = ext_shutdown_rx.unwrap_or_else(shutdown_on_signal);
+    let reader_handle = tokio::spawn(feed(pending, work_tx, progress.clone(), shutdown_rx.clone()));
 
     let progress_handle = if args.quiet || !own_progress {
         drop(done_rx);
@@ -137,36 +109,25 @@ pub(crate) async fn cmd_scan(
         )))
     };
 
-    let sem = Semaphore::new(args.concurrency);
-    let dispatcher_handle = tokio::spawn(dispatcher_loop(
+    // Backstop above everything one domain may legitimately use: the lookup, then up to four
+    // candidate URLs, each with a raw-redirect probe and a refetch.
+    let item_cap = RESOLVE_TIMEOUT + (args.request_timeout * 2 + args.connect_timeout * 3) * 4 + CAP_HEADROOM;
+    let concurrency = args.concurrency;
+    let resolver = Arc::new(resolver);
+    let args = Arc::new(args);
+    let dispatcher_handle = tokio::spawn(dispatch(
         work_rx,
         result_tx,
-        sem,
-        client,
-        resolver,
-        args.clone(),
-        dispatcher_cancel_rx,
+        concurrency,
+        item_cap,
+        shutdown_rx,
+        move |domain: String| {
+            let (client, resolver, args) = (client.clone(), resolver.clone(), args.clone());
+            async move { fetch_domain(&client, &resolver, domain, &args).await }
+        },
+        |domain| Some((error_row(domain, None, ErrorKind::Timeout, 0), None)),
     ));
-
-    reader_handle
-        .await
-        .context("reader task panicked")?
-        .context("reader failed")?;
-    dispatcher_handle
-        .await
-        .context("dispatcher task panicked")?
-        .context("dispatcher failed")?;
-    writer_handle
-        .await
-        .context("writer task panicked")?
-        .context("writer failed")?;
-
-    if let Some(h) = progress_handle {
-        h.abort();
-        let _ = h.await;
-    }
-
-    Ok(())
+    finish_stage("http", reader_handle, dispatcher_handle, writer_handle, progress_handle).await
 }
 
 fn build_client(args: &ScanArgs, resolver: hickory_resolver::TokioResolver) -> Result<Client> {
@@ -190,102 +151,6 @@ fn build_client(args: &ScanArgs, resolver: hickory_resolver::TokioResolver) -> R
         .build()
         .context("building HTTP client")?;
     Ok(client)
-}
-
-async fn dispatcher_loop(
-    mut work_rx: mpsc::Receiver<String>,
-    result_tx: mpsc::Sender<(Row, Option<HttpHeadersRow>)>,
-    sem: Semaphore,
-    client: Client,
-    resolver: hickory_resolver::TokioResolver,
-    args: ScanArgs,
-    mut cancel_rx: tokio::sync::watch::Receiver<bool>,
-) -> Result<()> {
-    let sem = Arc::new(sem);
-    let client = Arc::new(client);
-    let resolver = Arc::new(resolver);
-    let mut joinset = JoinSet::<()>::new();
-    let max_concurrency = args.concurrency;
-    let mut batch = Vec::with_capacity(DISPATCH_BATCH_SIZE);
-    let mut cancelled = false;
-
-    loop {
-        let domain = tokio::select! {
-            biased;
-            _ = cancel_rx.changed() => { cancelled = true; break; }
-            maybe = work_rx.recv() => match maybe { Some(d) => d, None => break },
-        };
-        if result_tx.is_closed() { break; }
-        batch.push(domain);
-        if batch.len() < DISPATCH_BATCH_SIZE {
-            continue;
-        }
-
-        for domain in batch.drain(..) {
-            let permit = sem
-                .clone()
-                .acquire_owned()
-                .await
-                .context("semaphore closed")?;
-
-            let client = client.clone();
-            let resolver = resolver.clone();
-            let tx = result_tx.clone();
-            let args_task = args.clone();
-
-            joinset.spawn(async move {
-                let _permit = permit;
-                if tx.is_closed() {
-                    return;
-                }
-                let result = fetch_domain(&client, &resolver, domain, &args_task).await;
-                let _ = tx.send(result).await;
-            });
-
-            while joinset.len() >= max_concurrency {
-                if joinset.join_next().await.is_none() {
-                    break;
-                }
-            }
-        }
-
-        tokio::time::sleep(DISPATCH_BATCH_SLEEP).await;
-    }
-
-    if !cancelled {
-        for domain in batch.drain(..) {
-            let permit = sem
-                .clone()
-                .acquire_owned()
-                .await
-                .context("semaphore closed")?;
-
-            let client = client.clone();
-            let resolver = resolver.clone();
-            let tx = result_tx.clone();
-            let args_task = args.clone();
-
-            joinset.spawn(async move {
-                let _permit = permit;
-                if tx.is_closed() {
-                    return;
-                }
-                let result = fetch_domain(&client, &resolver, domain, &args_task).await;
-                let _ = tx.send(result).await;
-            });
-
-            while joinset.len() >= max_concurrency {
-                if joinset.join_next().await.is_none() {
-                    break;
-                }
-            }
-        }
-
-        while joinset.join_next().await.is_some() {}
-    }
-
-    drop(result_tx);
-    Ok(())
 }
 
 fn writer_loop_db(
@@ -321,40 +186,34 @@ fn writer_loop_db(
         batch.push(row);
         progress.completed.fetch_add(1, Ordering::Relaxed);
         if batch.len() >= BATCH_SIZE {
-            if let Err(e) = flush_batch(&conn, &mut batch, country_reader.as_ref()) {
-                crate::shared::append_error_log(&db_path, &format!("http flush_batch: {e:#}"));
-                return Err(e);
-            }
-            if let Err(e) = flush_http_headers_batch(&conn, &mut headers_batch) {
-                crate::shared::append_error_log(&db_path, &format!("http flush_http_headers_batch: {e:#}"));
-                return Err(e);
-            }
-            if let Err(e) = crate::fingerprint::flush_detections_batch(&conn, &mut detections_batch) {
-                crate::shared::append_error_log(&db_path, &format!("http flush_detections_batch: {e:#}"));
-                return Err(e);
-            }
+            flush_scan(&conn, &db_path, &mut batch, &mut headers_batch, &mut detections_batch, country_reader.as_ref())?;
         }
     }
-
-    if !batch.is_empty() {
-        if let Err(e) = flush_batch(&conn, &mut batch, country_reader.as_ref()) {
-            crate::shared::append_error_log(&db_path, &format!("http flush_batch (final): {e:#}"));
-            return Err(e);
-        }
-    }
-    if !headers_batch.is_empty() {
-        if let Err(e) = flush_http_headers_batch(&conn, &mut headers_batch) {
-            crate::shared::append_error_log(&db_path, &format!("http flush_http_headers_batch (final): {e:#}"));
-            return Err(e);
-        }
-    }
-    if let Err(e) = crate::fingerprint::flush_detections_batch(&conn, &mut detections_batch) {
-        crate::shared::append_error_log(&db_path, &format!("http flush_detections_batch (final): {e:#}"));
-        return Err(e);
-    }
+    flush_scan(&conn, &db_path, &mut batch, &mut headers_batch, &mut detections_batch, country_reader.as_ref())?;
 
     let _ = done_tx.send(());
     Ok(())
+}
+
+/// Commit one batch's domains, headers and detections together: `flush_batch` sets `updated_at`,
+/// which takes the domain off the pending list, so it must not land without the other two.
+fn flush_scan(
+    conn: &rusqlite::Connection,
+    db_path: &std::path::Path,
+    batch: &mut Vec<Row>,
+    headers: &mut Vec<HttpHeadersRow>,
+    detections: &mut Vec<(String, Vec<crate::fingerprint::Detection>)>,
+    country_reader: Option<&maxminddb::Reader<Vec<u8>>>,
+) -> Result<()> {
+    if batch.is_empty() {
+        return Ok(());
+    }
+    atomic(conn, || {
+        flush_batch(conn, batch, country_reader)?;
+        flush_http_headers_batch(conn, headers)?;
+        crate::fingerprint::flush_detections_batch(conn, detections)
+    })
+    .inspect_err(|e| crate::shared::append_error_log(db_path, &format!("http flush: {e:#}")))
 }
 
 pub(crate) fn flush_batch(
@@ -381,7 +240,7 @@ pub(crate) fn flush_batch(
         }
     }
 
-    let mut sql = String::from("BEGIN;\n");
+    let mut sql = String::new();
     for row in batch.iter() {
         sql.push_str(&format!(
             "UPDATE domains SET
@@ -416,15 +275,13 @@ pub(crate) fn flush_batch(
             sql_string(row.domain.as_str()),
         ));
     }
-    sql.push_str("COMMIT;");
-    conn.execute_batch(&sql)?;
+    atomic(conn, || Ok(conn.execute_batch(&sql)?))?;
     batch.clear();
     Ok(())
 }
 
 pub(crate) fn flush_http_headers_batch(conn: &rusqlite::Connection, batch: &mut Vec<HttpHeadersRow>) -> Result<()> {
-    conn.execute_batch("BEGIN")?;
-    {
+    atomic(conn, || {
         let mut stmt = conn.prepare(
             "INSERT INTO http_headers (
                 domain, hsts, csp, x_frame_options, x_content_type_options,
@@ -452,8 +309,8 @@ pub(crate) fn flush_http_headers_batch(conn: &rusqlite::Connection, batch: &mut 
                 row.permissions_policy.as_deref(),
             ])?;
         }
-    }
-    conn.execute_batch("COMMIT")?;
+        Ok(())
+    })?;
     batch.clear();
     Ok(())
 }
@@ -497,7 +354,11 @@ pub(crate) async fn fetch_domain(
     }
 
     let kind = last_err.and_then(|e| e.kind).unwrap_or(ErrorKind::Other);
-    (Row {
+    (error_row(domain, ip, kind, start.elapsed().as_millis() as u64), None)
+}
+
+fn error_row(domain: String, ip: Option<String>, kind: ErrorKind, elapsed_ms: u64) -> Row {
+    Row {
         domain,
         status: ScanStatus::Error,
         ip,
@@ -508,12 +369,12 @@ pub(crate) async fn fetch_domain(
         server: None,
         powered_by: None,
         error_kind: Some(kind),
-        elapsed_ms: start.elapsed().as_millis() as u64,
+        elapsed_ms,
         redirect_chain: vec![],
         cms: None,
         country_code: None,
         detections: vec![],
-    }, None)
+    }
 }
 
 pub(crate) fn candidate_urls(domain: &str) -> [String; 4] {
@@ -605,7 +466,14 @@ async fn fetch_url(client: &Client, url: &str, domain: &str, args: &ScanArgs) ->
         && row.final_url.as_deref() == Some(url)
     {
         if let Some(location) =
-            raw_http_redirect_location(url, &args.user_agent, args.connect_timeout).await
+            // Only the connect is bounded in there; a host that accepts and then goes silent is not.
+            tokio::time::timeout(
+                args.connect_timeout * 3,
+                raw_http_redirect_location(url, &args.user_agent, args.connect_timeout),
+            )
+            .await
+            .ok()
+            .flatten()
         {
             return fetch_url_inner(client, &location, domain, args).await;
         }
@@ -925,5 +793,52 @@ mod parser_tests {
     #[test]
     fn detect_cms_exchange_from_url() {
         assert_eq!(detect_cms(None, b"", None, Some("https://mail.example.ch/owa/auth")), Some("exchange".into()));
+    }
+}
+
+#[cfg(test)]
+mod flush_tests {
+    use super::*;
+
+    #[test]
+    fn updated_at_never_lands_without_the_rows_it_vouches_for() {
+        // specs/tla/ScanPipeline.bug_flush_parcial
+        let db = std::env::temp_dir().join(format!("helvetiscan-http-flush-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&db);
+        let conn = crate::shared::open_db(&db).unwrap();
+        crate::schema::ensure_schema(&conn).unwrap();
+        conn.execute_batch("INSERT INTO domains (domain) VALUES ('a.ch'); DROP VIEW risk_score; DROP TABLE software_detections;")
+            .unwrap();
+
+        let (tx, rx) = mpsc::channel(4);
+        let row = Row {
+            domain: "a.ch".into(),
+            status: ScanStatus::Ok,
+            ip: None,
+            final_url: None,
+            status_code: Some(200),
+            title: None,
+            body_hash: None,
+            server: None,
+            powered_by: None,
+            error_kind: None,
+            elapsed_ms: 1,
+            redirect_chain: vec![],
+            cms: None,
+            country_code: None,
+            detections: vec![],
+        };
+        tx.try_send((row, None)).unwrap();
+        drop(tx);
+        let (done_tx, _done_rx) = tokio::sync::oneshot::channel();
+        let progress = Arc::new(Progress::new(1, "ok", "err"));
+        assert!(writer_loop_db(db.clone(), rx, progress, done_tx, PathBuf::from("/nonexistent")).is_err());
+
+        let pending: i64 = conn
+            .query_row("SELECT COUNT(*) FROM domains WHERE updated_at IS NULL", [], |r| r.get(0))
+            .unwrap();
+        drop(conn);
+        let _ = std::fs::remove_file(&db);
+        assert_eq!(pending, 1, "domain marked scanned although its detections were never stored");
     }
 }

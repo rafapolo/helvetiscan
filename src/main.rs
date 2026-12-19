@@ -214,7 +214,7 @@ pub(crate) struct PortsArgs {
     #[arg(long, help = "Suppress progress bar output")]
     pub(crate) quiet: bool,
 
-    #[arg(long, help = "Re-scan domains whose error_kind matches this value (e.g. 'timeout')")]
+    #[arg(long, help = "Not supported for ports (no error_kind is recorded); re-run without it to pick up pending domains")]
     pub(crate) retry_errors: Option<String>,
 
     #[arg(long, help = "Re-grab banners for open ports that currently have no banner")]
@@ -1113,16 +1113,35 @@ async fn cmd_full_pipeline(args: FullArgs) -> Result<()> {
 
     let phase1_secs = phase1_t0.elapsed().as_secs_f64();
     eprintln!("\n=== Phase 1 done ({phase1_secs:.1}s) ===");
+    let mut failed: Vec<String> = Vec::new();
     for (name, result) in &phase1_results {
         match result {
             Ok(_)  => eprintln!("  {name}: ok"),
-            Err(e) => eprintln!("  {name}: FAILED: {e}"),
+            Err(e) => {
+                eprintln!("  {name}: FAILED: {e:#}");
+                failed.push(name.to_string());
+            }
         }
     }
     for msg in &phase1_panics {
         eprintln!("  task panicked: {msg}");
+        failed.push(format!("panic: {msg}"));
     }
     let _ = std::io::stderr().flush();
+
+    if *global_rx.borrow() {
+        return Err(anyhow!("full: shut down during phase 1; re-run to pick up the pending domains"));
+    }
+    // From here on the steps are long synchronous SQLite passes that cannot watch a channel. Each
+    // one is transactional or rebuilt from scratch by a re-run, so a shutdown just ends the process.
+    {
+        let mut rx = global_rx.clone();
+        tokio::spawn(async move {
+            crate::shared::cancelled(&mut rx).await;
+            eprintln!("\nfull: shut down before finishing; re-run to resume");
+            std::process::exit(130);
+        });
+    }
 
     // ═══════════════════════════════════════════════════════════════════════
     //  Phase 2 — Sequential post-processing (depends on Phase 1 data)
@@ -1137,14 +1156,17 @@ async fn cmd_full_pipeline(args: FullArgs) -> Result<()> {
             let t0 = std::time::Instant::now();
             match $fut {
                 Ok(_)  => eprintln!("ok ({:.1}s)", t0.elapsed().as_secs_f64()),
-                Err(e) => eprintln!("FAILED ({:.1}s): {e}", t0.elapsed().as_secs_f64()),
+                Err(e) => {
+                    eprintln!("FAILED ({:.1}s): {e:#}", t0.elapsed().as_secs_f64());
+                    failed.push($label.to_string());
+                }
             }
         }};
     }
 
     step2!("smtp-check",  smtp_check::cmd_smtp_check(SmtpCheckArgs {
         db: db.clone(), ..SmtpCheckArgs::default()
-    }, None, None).await);
+    }, Some(global_rx.clone()), None).await);
     // No separate detect step: `scan` (Phase 1) already fingerprinted every homepage it fetched.
     step2!("update-cves", cve::cmd_update_cves(db.clone(), false).await);
     step2!("verify-cves", cve_verify::cmd_verify_cves(db.clone(), 100, None, false, false, false, 30, 0.0).await);
@@ -1165,11 +1187,28 @@ async fn cmd_full_pipeline(args: FullArgs) -> Result<()> {
     let phase3_t0 = std::time::Instant::now();
     match benchmark::cmd_benchmark(db.clone()).await {
         Ok(_)  => eprintln!("=== Phase 3 done ({:.1}s) ===", phase3_t0.elapsed().as_secs_f64()),
-        Err(e) => eprintln!("=== Phase 3 FAILED ({:.1}s): {e} ===", phase3_t0.elapsed().as_secs_f64()),
+        Err(e) => {
+            eprintln!("=== Phase 3 FAILED ({:.1}s): {e:#} ===", phase3_t0.elapsed().as_secs_f64());
+            failed.push("benchmark".to_string());
+        }
     }
 
     let total_secs = phase1_t0.elapsed().as_secs_f64();
-    eprintln!("\nfull pipeline complete ({total_secs:.1}s total).");
+    // A step that fails or is cancelled is skipped, not fatal: the pipeline finishes the rest and
+    // exits 0 so monthly.sh carries on. The skipped step's domains simply stay pending (its own
+    // next run picks them up), which is why it must not also leave a false "scanned at" marker —
+    // see the per-stage `finish_stage` contract. A global shutdown is different: it returns Err /
+    // force-exits above, so an interrupted run is never mistaken for a complete one.
+    if failed.is_empty() {
+        eprintln!("\nfull pipeline complete ({total_secs:.1}s total).");
+    } else {
+        eprintln!(
+            "\nfull pipeline finished with {} skipped step(s) ({total_secs:.1}s total): {}",
+            failed.len(),
+            failed.join(", ")
+        );
+        eprintln!("  their domains stay pending — re-run to pick them up.");
+    }
     Ok(())
 }
 
