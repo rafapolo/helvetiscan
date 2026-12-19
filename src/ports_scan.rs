@@ -59,6 +59,31 @@ pub(crate) fn load_ports_targets(
     Ok(rows)
 }
 
+/// Targets for `--reprobe-ssh`: hosts with an open OpenSSH port 22 whose `ssh_password_auth` has
+/// not been determined yet. Used to backfill the *sshole (CVE-2026-123158) auth signal on data
+/// scanned before the probe existed, without re-running the full port sweep.
+///
+/// Deduplicated by IP (one representative domain per IP): many `.ch` domains share one SSH host,
+/// so probing per domain would hit the same server hundreds of times. The auth result is written
+/// to the representative domain's row; the final count joins it back to every domain on that IP.
+pub(crate) fn load_ssh_reprobe_targets(
+    conn: &rusqlite::Connection,
+) -> Result<Vec<(String, Option<String>)>> {
+    let mut stmt = conn.prepare(
+        "SELECT MIN(domain), ip FROM ports_info
+         WHERE port = 22
+           AND ssh_password_auth IS NULL
+           AND banner LIKE '%OpenSSH%'
+           AND ip IS NOT NULL AND ip <> '127.0.0.1'
+         GROUP BY ip
+         ORDER BY ip",
+    )?;
+    let rows: Vec<(String, Option<String>)> = stmt
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<std::result::Result<_, _>>()?;
+    Ok(rows)
+}
+
 pub(crate) fn load_banner_targets(
     conn: &rusqlite::Connection,
 ) -> Result<HashMap<String, Vec<(u16, IpAddr)>>> {
@@ -90,16 +115,22 @@ pub(crate) fn load_banner_targets(
 }
 
 pub(crate) async fn cmd_ports(
-    args: PortsArgs,
+    mut args: PortsArgs,
     ext_shutdown_rx: Option<tokio::sync::watch::Receiver<bool>>,
     ext_progress: Option<std::sync::Arc<Progress>>,
 ) -> Result<()> {
     if args.concurrency == 0 {
         return Err(anyhow!("--concurrency must be > 0"));
     }
+    // SSH re-probe mode scans only port 22; force the port filter so fetch_ports_info skips the
+    // rest of the port set and the none-auth probe runs for every selected OpenSSH host.
+    if args.reprobe_ssh && args.ports.is_none() {
+        args.ports = Some(vec![22]);
+    }
     let conn =
         crate::shared::open_db(&args.db).with_context(|| format!("open db {:?}", args.db))?;
     crate::schema::migrate_ports_targeted_at(&conn)?;
+    crate::schema::migrate_ports_ssh_signals(&conn)?;
 
     if args.grab_banners {
         let targets = load_banner_targets(&conn)?;
@@ -107,7 +138,11 @@ pub(crate) async fn cmd_ports(
         return cmd_grab_banners(args, targets, ext_shutdown_rx, ext_progress).await;
     }
 
-    let pending = load_ports_targets(&conn, args.domain.as_deref(), args.retry_errors.as_deref(), args.ports.as_deref())?;
+    let pending = if args.reprobe_ssh {
+        load_ssh_reprobe_targets(&conn)?
+    } else {
+        load_ports_targets(&conn, args.domain.as_deref(), args.retry_errors.as_deref(), args.ports.as_deref())?
+    };
     drop(conn);
 
     if pending.is_empty() {
@@ -336,6 +371,8 @@ async fn fetch_ports_info(resolver: &TokioResolver, domain: String, stored_ip: O
             service,
             open: result.unwrap_or(false),
             banner: None,
+            ssh_password_auth: None,
+            ssh_fingerprint: None,
         })
         .collect();
 
@@ -345,6 +382,8 @@ async fn fetch_ports_info(resolver: &TokioResolver, domain: String, stored_ip: O
             service: "snmp",
             open: snmp_banner.is_some(),
             banner: snmp_banner,
+            ssh_password_auth: None,
+            ssh_fingerprint: None,
         });
     }
 
@@ -361,6 +400,17 @@ async fn fetch_ports_info(resolver: &TokioResolver, domain: String, stored_ip: O
     for (port, banner) in banner_ports.iter().zip(banners) {
         if let Some(r) = results.iter_mut().find(|r| r.port == *port) {
             r.banner = banner;
+        }
+    }
+
+    // *sshole (CVE-2026-123158): the bug is only reachable when password auth is enabled, which the
+    // banner cannot show. For open OpenSSH ports, run the non-intrusive `none`-auth probe (asks the
+    // server which methods it offers; never submits a credential or the bypass itself).
+    if let Some(r) = results.iter_mut().find(|r| r.port == 22 && r.open) {
+        if r.banner.as_deref().is_some_and(|b| b.starts_with("SSH-2.0-OpenSSH")) {
+            let (pw, fp) = crate::ssh_probe::probe_ssh_auth(ip).await;
+            r.ssh_password_auth = pw;
+            r.ssh_fingerprint = fp;
         }
     }
 
@@ -496,7 +546,7 @@ async fn fetch_banners_only(domain: String, targets: Vec<(u16, IpAddr)>) -> Port
                 .map(|&(_, s)| s)
                 .unwrap_or("unknown");
             // Use "" as sentinel so banner IS NULL check excludes already-attempted ports
-            PortResult { port, service, open: true, banner: Some(banner.unwrap_or_default()) }
+            PortResult { port, service, open: true, banner: Some(banner.unwrap_or_default()), ssh_password_auth: None, ssh_fingerprint: None }
         })
         .collect();
     PortsRow { domain, ip, results }
@@ -1114,12 +1164,14 @@ fn flush_ports_batch(conn: &rusqlite::Connection, batch: &mut Vec<PortsRow>, upd
     conn.execute_batch("BEGIN")?;
     {
         let mut port_stmt = conn.prepare(
-            "INSERT INTO ports_info (domain, port, service, banner, ip, scanned_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, datetime('now'))
+            "INSERT INTO ports_info (domain, port, service, banner, ip, scanned_at, ssh_password_auth, ssh_fingerprint)
+             VALUES (?1, ?2, ?3, ?4, ?5, datetime('now'), ?6, ?7)
              ON CONFLICT (domain, port) DO UPDATE SET
-                banner     = COALESCE(excluded.banner, ports_info.banner),
-                ip         = excluded.ip,
-                scanned_at = excluded.scanned_at",
+                banner            = COALESCE(excluded.banner, ports_info.banner),
+                ip                = excluded.ip,
+                scanned_at        = excluded.scanned_at,
+                ssh_password_auth = COALESCE(excluded.ssh_password_auth, ports_info.ssh_password_auth),
+                ssh_fingerprint   = COALESCE(excluded.ssh_fingerprint, ports_info.ssh_fingerprint)",
         )?;
         let mut scanned_stmt = conn.prepare(
             "UPDATE domains SET ports_scanned_at = datetime('now') WHERE domain = ?1",
@@ -1135,6 +1187,8 @@ fn flush_ports_batch(conn: &rusqlite::Connection, batch: &mut Vec<PortsRow>, upd
                     result.service,
                     result.banner.as_deref(),
                     row.ip.as_deref(),
+                    result.ssh_password_auth,
+                    result.ssh_fingerprint.as_deref(),
                 ])?;
             }
             if update_scanned_at {

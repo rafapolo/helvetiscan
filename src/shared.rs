@@ -200,6 +200,10 @@ pub(crate) struct PortResult {
     pub(crate) service: &'static str,
     pub(crate) open: bool,
     pub(crate) banner: Option<String>,
+    /// Port 22 only: Some(true/false) from the `none`-auth probe, None if not probed.
+    pub(crate) ssh_password_auth: Option<bool>,
+    /// Port 22 only: observed host-key algorithm, None if not probed.
+    pub(crate) ssh_fingerprint: Option<String>,
 }
 
 #[derive(Debug, Clone)]

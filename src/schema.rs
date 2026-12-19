@@ -221,6 +221,7 @@ pub(crate) fn ensure_schema(conn: &rusqlite::Connection) -> Result<()> {
     migrate_domains_country_code(conn)?;
     migrate_ports_ip_from_domains(conn)?;
     migrate_ports_targeted_at(conn)?;
+    migrate_ports_ssh_signals(conn)?;
     migrate_snapshot_runs_status_coverage(conn)?;
 
     migrate_cve_catalog_epss(conn)?;
@@ -372,6 +373,25 @@ pub(crate) fn ensure_schema(conn: &rusqlite::Connection) -> Result<()> {
         ORDER BY domain_count DESC;
     ")?;
 
+    // *sshole (CVE-2026-123158) candidate view. cve_matches already encodes the OpenSSH <= 10.6
+    // version gate via the catalog; this adds the port-22 SSH auth-probe signal. A host counts as
+    // exploitable-population only when password/keyboard-interactive auth is actually offered
+    // (ssh_password_auth = 1). The musl/Alpine condition is NOT confirmable from the network, so it
+    // is left as ssh_fingerprint (raw negotiated algorithms) for inspection, never a hard filter.
+    conn.execute_batch("DROP VIEW IF EXISTS sshole_candidates;")?;
+    conn.execute_batch("
+        CREATE VIEW sshole_candidates AS
+        SELECT
+            p.domain,
+            p.ip,
+            p.banner,
+            p.ssh_password_auth,
+            p.ssh_fingerprint
+        FROM ports_info p
+        JOIN cve_matches m ON m.domain = p.domain AND m.cve_id = 'CVE-2026-123158'
+        WHERE p.port = 22;
+    ")?;
+
     // Must run after every view above is (re)defined: SQLite's ALTER TABLE DROP COLUMN
     // validates all dependent views before dropping a column, so it fails outright if any
     // view elsewhere in the schema has a stale/broken definition (e.g. one still being fixed
@@ -461,6 +481,29 @@ pub(crate) fn migrate_ports_info(conn: &rusqlite::Connection) -> Result<()> {
         backfill.push_str("COMMIT;");
         conn.execute_batch(&backfill)?;
         conn.execute_batch("DROP TABLE IF EXISTS ports_info_legacy;")?;
+    }
+    Ok(())
+}
+
+/// Add the SSH auth-probe signal columns to `ports_info` (additive, idempotent).
+///
+/// - `ssh_password_auth`: 1 if the server offered `password`/`keyboard-interactive` in the
+///   `none`-auth method list, 0 if not, NULL if not probed. This is a standard reconnaissance
+///   query (SSH_MSG_USERAUTH_REQUEST with method "none"); it never attempts to authenticate.
+/// - `ssh_fingerprint`: raw, honest server identity signal — the negotiated kex + host-key
+///   algorithm name-lists from KEXINIT. NOT a distro label: Alpine/musl cannot be confirmed from
+///   the network, so this stores the observable fact and leaves interpretation to queries.
+pub(crate) fn migrate_ports_ssh_signals(conn: &rusqlite::Connection) -> Result<()> {
+    let has_col: bool = conn.query_row(
+        "SELECT COUNT(*) > 0 FROM pragma_table_info('ports_info') WHERE name = 'ssh_password_auth'",
+        [],
+        |r| r.get(0),
+    ).unwrap_or(false);
+    if !has_col {
+        conn.execute_batch("
+            ALTER TABLE ports_info ADD COLUMN ssh_password_auth INTEGER;
+            ALTER TABLE ports_info ADD COLUMN ssh_fingerprint TEXT;
+        ")?;
     }
     Ok(())
 }

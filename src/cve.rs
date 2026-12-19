@@ -127,6 +127,12 @@ const SEED_CVES: &[(&str, &str, &str, f64, &str, &str, &str)] = &[
     ("openssh", "CVE-2024-6387", "HIGH", 8.1, "8.5p1", "9.7p1", "regreSSHion — OpenSSH unauthenticated RCE via race in SIGALRM handler (KEV)"),
     ("openssh", "CVE-2023-38408", "CRITICAL", 9.8, "0", "9.3p1", "OpenSSH ssh-agent forwarding RCE via remote library loading"),
     ("openssh", "CVE-2023-51385", "MEDIUM", 6.5, "0", "9.6", "OpenSSH OS command injection via shell metacharacters in host or username"),
+    // *sshole — only exploitable on musl/Alpine builds without PAM AND with password auth enabled;
+    // neither condition is visible from the banner, so this version match is an over-inclusive
+    // CANDIDATE signal. extract_version strips the pN suffix (10.6p2 -> 10.6), so the fixed 10.6p2
+    // cannot be told apart from the vulnerable 10.6p1 by version alone; affected_to="10.6" keeps the
+    // vulnerable 10.6p0/p1 at the cost of also flagging patched 10.6p2. Real gating = ssh_password_auth.
+    ("openssh", "CVE-2026-123158", "HIGH", 8.1, "0", "10.6", "*sshole — OpenSSH password auth bypass on musl/Alpine builds without PAM; '*' account hash matches a failed hash (fixed in 10.6p2)"),
     // Microsoft IIS (server header: Microsoft-IIS/x.x)
     ("iis", "CVE-2017-7269", "CRITICAL", 9.8, "6.0", "6.0", "Microsoft IIS 6.0 WebDAV buffer overflow RCE"),
     ("iis", "CVE-2015-1635", "CRITICAL", 9.8, "7.5", "8.5", "Microsoft IIS HTTP.sys remote code execution"),
@@ -960,10 +966,9 @@ pub(crate) fn populate_domain_technologies(conn: &rusqlite::Connection) -> Resul
 
          INSERT OR REPLACE INTO domain_technologies (domain, technology, version, source)
          SELECT p.domain, 'openssh',
-                CASE WHEN lower(coalesce(p.banner, '')) LIKE 'ssh-%'
-                     THEN substr(lower(p.banner), 5) END,
+                hs_banner_version(p.banner, 'openssh'),
                 'port_banner'
-         FROM ports_info p WHERE lower(coalesce(p.banner, '')) LIKE '%ssh%';
+         FROM ports_info p WHERE lower(coalesce(p.banner, '')) LIKE '%openssh%';
 
          INSERT OR REPLACE INTO domain_technologies (domain, technology, version, source)
          SELECT p.domain, 'redis', NULL, 'port_banner'
@@ -1536,6 +1541,39 @@ mod tests {
             )
             .unwrap();
         assert!(n > 0, "expected OpenSSH CVE match from port 22 banner");
+    }
+
+    #[test]
+    fn run_cve_matching_matches_sshole_by_version() {
+        let conn = in_memory_db();
+        seed_hardcoded_cves(&conn).unwrap();
+
+        conn.execute_batch(
+            "INSERT INTO domains (domain) VALUES ('vuln.ch'), ('patched.ch');
+             INSERT INTO ports_info (domain, port, service, banner) VALUES ('vuln.ch', 22, 'ssh', 'SSH-2.0-OpenSSH_9.9');
+             INSERT INTO ports_info (domain, port, service, banner) VALUES ('patched.ch', 22, 'ssh', 'SSH-2.0-OpenSSH_11.0');",
+        )
+        .unwrap();
+
+        { populate_domain_technologies(&conn).unwrap(); run_cve_matching(&conn).unwrap() };
+
+        let vuln: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM cve_matches WHERE domain='vuln.ch' AND cve_id='CVE-2026-123158'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(vuln, 1, "OpenSSH 9.9 must match *sshole CVE-2026-123158");
+
+        let patched: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM cve_matches WHERE domain='patched.ch' AND cve_id='CVE-2026-123158'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(patched, 0, "OpenSSH 11.0 (> 10.6) must not match *sshole");
     }
 
     #[test]

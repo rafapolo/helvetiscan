@@ -23,3 +23,6 @@ exploit/
 
 # private exploit/RCE analysis — never publish
 docs/rce/
+
+# private ops docs — nosso segredo, never publish
+docs/private/

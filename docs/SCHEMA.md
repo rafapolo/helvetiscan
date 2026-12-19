@@ -76,6 +76,8 @@ erDiagram
         VARCHAR   banner
         VARCHAR   ip
         TIMESTAMP scanned_at
+        INTEGER   ssh_password_auth
+        VARCHAR   ssh_fingerprint
     }
     subdomains {
         VARCHAR   domain PK
@@ -271,6 +273,8 @@ Ports probed (UDP): **161**
 | `banner` | VARCHAR | Service banner or version string (ports 22, 23, 25, 587, 389, 1433, 3306, 6379, 9200, 11211, 27017, 2375, 6443; sysDescr for SNMP 161/UDP) |
 | `ip` | VARCHAR | Resolved IP (same for all ports of a domain) |
 | `scanned_at` | TIMESTAMP | |
+| `ssh_password_auth` | INTEGER | Port 22 only. `1` = server offers `password`/`keyboard-interactive`, `0` = offers neither, `NULL` = not probed. From the non-intrusive `none`-auth probe (`src/ssh_probe.rs`); never attempts a credential. Used to gate *sshole / CVE-2026-123158. |
+| `ssh_fingerprint` | VARCHAR | Port 22 only. Observed host-key algorithm (e.g. `ssh-ed25519`). Honest raw signal, **not** a distro label — Alpine/musl is not determinable from the network. |
 
 ### `subdomains`
 
@@ -537,6 +541,36 @@ Requires the `ns_staging` table to be populated via the `sovereignty` command. U
 -- Domains where a single NS operator controls >10% of .ch
 SELECT ns_operator, domain_count, pct_of_ch FROM ns_concentration WHERE pct_of_ch > 10;
 ```
+
+## `sshole_candidates` View
+
+Candidate set for *sshole (CVE-2026-123158), the OpenSSH password-auth bypass on musl/Alpine
+builds without PAM. Joins `cve_matches` (which encodes the OpenSSH `<= 10.6` version gate via the
+catalog) with the port-22 SSH auth-probe signals.
+
+```sql
+-- Exploitable population: OpenSSH <= 10.6 with password auth actually enabled
+SELECT COUNT(*) FROM sshole_candidates WHERE ssh_password_auth = 1;
+```
+
+| Column | Type | Notes |
+|---|---|---|
+| `domain` | TEXT | |
+| `ip` | TEXT | |
+| `banner` | TEXT | Port-22 SSH banner |
+| `ssh_password_auth` | INTEGER | `1` = password/keyboard-interactive offered (exploitable population), `0` = not, `NULL` = not yet probed |
+| `ssh_fingerprint` | TEXT | Observed host-key algorithm |
+
+**Caveats, by design:**
+- The `musl`/Alpine condition is **not** confirmable from the network (the banner strips the OS tag
+  on Alpine/RHEL/CentOS alike; KEXINIT ordering reflects the OpenSSH version and crypto backend, not
+  libc). So this view yields the **exploitable upper bound among password-auth hosts**, not a
+  confirmed-Alpine count. `ssh_fingerprint` is provided for inspection only.
+- `extract_version` strips the OpenSSH `pN` suffix, so the fixed `10.6p2` cannot be told apart from
+  the vulnerable `10.6p1`; `affected_to = "10.6"` keeps `10.6p0/p1` at the cost of also flagging an
+  already-patched `10.6p2`.
+- `ssh_password_auth` is populated only after a port-22 (re-)scan that runs the probe; rows scanned
+  before that are `NULL`.
 
 ### `ns_staging`
 

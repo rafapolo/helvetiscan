@@ -363,6 +363,7 @@ async fn sample_domains_e2e_scan() {
         quiet: false,
         retry_errors: None,
         grab_banners: false,
+        reprobe_ssh: false,
         ports: None,
     }, None, None)
     .await
@@ -1146,4 +1147,21 @@ fn maxminddb_asn_and_country_lookup_real_files() {
     let country_reader = maxminddb::Reader::open_readfile(c).unwrap();
     let cc: maxminddb::geoip2::Country = country_reader.lookup(ip).unwrap().decode().unwrap().unwrap();
     assert_eq!(cc.country.iso_code, Some("US"));
+}
+
+#[tokio::test]
+#[ignore = "network-dependent: live SSH probe against github.com:22"]
+async fn ssh_probe_live_github() {
+    use std::net::ToSocketAddrs;
+    let ip = "github.com:22"
+        .to_socket_addrs()
+        .unwrap()
+        .next()
+        .unwrap()
+        .ip();
+    let (pw, fp) = crate::ssh_probe::probe_ssh_auth(ip).await;
+    eprintln!("github.com ssh probe: password_auth={pw:?} fingerprint={fp:?}");
+    // GitHub's SSH endpoint answers the handshake and offers publickey only.
+    assert_eq!(pw, Some(false), "expected a definitive negative, got {pw:?}");
+    assert!(fp.is_some(), "expected a host-key fingerprint");
 }

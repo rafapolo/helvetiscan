@@ -38,7 +38,9 @@ bun run serve     # web/serve.js — static file server (serves .arrow/.parquet 
 ### The CLI: one crate, one binary, per-module files
 `src/main.rs` defines the `clap` CLI and dispatches to sibling modules — one file per scan type
 (`http_scan.rs`, `dns_scan.rs`, `tls_scan.rs`, `ports_scan.rs`, `smtp_check.rs`, `subdomains.rs`,
-`email_security.rs`, `cve.rs`, `classify.rs`, `sovereignty.rs`, `benchmark.rs`, `geocode.rs`). `shared.rs` holds
+`email_security.rs`, `cve.rs`, `classify.rs`, `sovereignty.rs`, `benchmark.rs`, `geocode.rs`). `ports_scan.rs`
+runs a non-intrusive SSH `none`-auth probe (`ssh_probe.rs`, via `russh`) on open OpenSSH port-22 hosts to record
+`ssh_password_auth`/`ssh_fingerprint` (for *sshole / CVE-2026-123158; it never attempts auth). `shared.rs` holds
 common row structs, the `ErrorKind`/`ScanStatus` enums, the async DNS resolver, SQL escaping helpers, and the
 progress-bar/reporter machinery. `schema.rs` owns all `CREATE TABLE`/`CREATE VIEW` DDL and runs on every DB open.
 

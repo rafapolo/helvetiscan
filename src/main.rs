@@ -10,6 +10,7 @@ mod http_scan;
 mod dns_scan;
 mod tls_scan;
 mod ports_scan;
+mod ssh_probe;
 mod smtp_check;
 mod subdomains;
 mod email_security;
@@ -218,6 +219,13 @@ pub(crate) struct PortsArgs {
 
     #[arg(long, help = "Re-grab banners for open ports that currently have no banner")]
     pub(crate) grab_banners: bool,
+
+    #[arg(
+        long,
+        help = "Re-probe only port 22 on hosts with an OpenSSH banner whose ssh_password_auth is \
+                still unknown (runs the non-intrusive none-auth probe for *sshole / CVE-2026-123158)"
+    )]
+    pub(crate) reprobe_ssh: bool,
 
     #[arg(
         long,
@@ -632,6 +640,7 @@ impl Default for PortsArgs {
             quiet: false,
             retry_errors: None,
             grab_banners: false,
+            reprobe_ssh: false,
             ports: None,
         }
     }
